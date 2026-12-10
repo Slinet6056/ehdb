@@ -194,6 +194,7 @@ func (ti *TorrentImporter) processGallery(ctx context.Context, gid int, token st
 
 	if reason, ok := suspectedAbnormalWebPageReason(body); ok {
 		reason = enrichAbnormalReasonWithAPIProbe(reason, ti.client, ti.logger)
+		logAbnormalPageDiagnostics(ti.logger, "gallery_torrents", url, reason, body)
 		return 0, fmt.Errorf("torrent page abnormal: %s: %w", reason, ErrAbnormalPage)
 	}
 

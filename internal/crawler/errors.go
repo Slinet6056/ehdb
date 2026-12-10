@@ -6,6 +6,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"go.uber.org/zap"
 )
 
 var (
@@ -92,7 +95,14 @@ func (e *PartialBackfillError) Unwrap() error {
 	return e.Cause
 }
 
-var temporaryBanPattern = regexp.MustCompile(`(?i)your ip address has been temporarily banned.*?ban expires in [^<\n]+`)
+var (
+	temporaryBanPattern    = regexp.MustCompile(`(?i)your ip address has been temporarily banned.*?ban expires in [^<\n]+`)
+	titleTagPattern        = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	whitespacePattern      = regexp.MustCompile(`\s+`)
+	trackerPasskeyPattern  = regexp.MustCompile(`(?i)(https?://[^/\s"'<>]*ehtracker\.org/\d+/)([0-9a-f]{16,})(/announce)`)
+	sensitiveQueryPattern  = regexp.MustCompile(`(?i)([?&](?:p|key|passkey|ipb_pass_hash|igneous|sk)=)([^&"'\s<>]+)`)
+	sensitiveCookiePattern = regexp.MustCompile(`(?i)(ipb_member_id|ipb_pass_hash|igneous|sk)=([^;\s"'<>]+)`)
+)
 
 func extractTemporaryBanMessage(content string) (string, bool) {
 	if content == "" {
@@ -138,36 +148,40 @@ func isAuthFailureBody(body []byte) (string, bool) {
 	return "", false
 }
 
+func extractHTMLTitle(content string) (string, bool) {
+	match := titleTagPattern.FindStringSubmatch(content)
+	if len(match) < 2 {
+		return "", false
+	}
+
+	title := strings.TrimSpace(whitespacePattern.ReplaceAllString(match[1], " "))
+	return title, true
+}
+
+func hasNormalEHPageStructure(lowerContent string) bool {
+	return strings.Contains(lowerContent, "/announce") ||
+		strings.Contains(lowerContent, "gallerytorrents.php") ||
+		strings.Contains(lowerContent, "searchnav") ||
+		strings.Contains(lowerContent, "nexturl=") ||
+		strings.Contains(lowerContent, "class=\"itg") ||
+		strings.Contains(lowerContent, "class=\"gl1t") ||
+		strings.Contains(lowerContent, "class=\"gl3t") ||
+		strings.Contains(lowerContent, "posted_") ||
+		strings.Contains(lowerContent, "id=\"torrentinfo\"") ||
+		strings.Contains(lowerContent, "no torrents have been added")
+}
+
 func abnormalGalleryListPageReason(body []byte) (string, bool) {
 	trimmed := strings.TrimSpace(string(body))
 	if trimmed == "" {
 		return "received blank gallery list page", true
 	}
 
+	if reason, ok := suspectedAbnormalWebPageReason(body); ok {
+		return reason, true
+	}
+
 	lowerContent := strings.ToLower(trimmed)
-	if match, ok := extractTemporaryBanMessage(trimmed); ok {
-		return match, true
-	}
-
-	abnormalMarkers := []string{
-		"your ip address has been temporarily banned",
-		"ban expires in",
-		"attention required",
-		"just a moment",
-		"checking your browser before accessing",
-		"captcha",
-		"cf-browser-verification",
-		"cf_chl_opt",
-		"ddos-guard",
-		"access denied",
-	}
-
-	for _, marker := range abnormalMarkers {
-		if strings.Contains(lowerContent, marker) {
-			return marker, true
-		}
-	}
-
 	hasGalleryListStructure := strings.Contains(lowerContent, "searchnav") ||
 		strings.Contains(lowerContent, "nexturl=") ||
 		strings.Contains(lowerContent, "class=\"itg") ||
@@ -193,26 +207,120 @@ func suspectedAbnormalWebPageReason(body []byte) (string, bool) {
 	}
 
 	lowerContent := strings.ToLower(trimmed)
-	abnormalMarkers := []string{
+	unambiguousMarkers := []string{
 		"your ip address has been temporarily banned",
 		"ban expires in",
-		"attention required",
-		"just a moment",
 		"checking your browser before accessing",
-		"captcha",
 		"cf-browser-verification",
 		"cf_chl_opt",
 		"ddos-guard",
-		"access denied",
 	}
 
-	for _, marker := range abnormalMarkers {
+	for _, marker := range unambiguousMarkers {
 		if strings.Contains(lowerContent, marker) {
 			return marker, true
 		}
 	}
 
+	challengeTitleMarkers := []string{
+		"attention required",
+		"just a moment",
+		"captcha",
+		"access denied",
+	}
+
+	if title, hasTitle := extractHTMLTitle(trimmed); hasTitle {
+		lowerTitle := strings.ToLower(title)
+		for _, marker := range challengeTitleMarkers {
+			if strings.Contains(lowerTitle, marker) {
+				return marker, true
+			}
+		}
+		return "", false
+	}
+
+	if !hasNormalEHPageStructure(lowerContent) {
+		for _, marker := range challengeTitleMarkers {
+			if strings.Contains(lowerContent, marker) {
+				return marker, true
+			}
+		}
+	}
+
 	return "", false
+}
+
+func sanitizePageText(s string) string {
+	s = trackerPasskeyPattern.ReplaceAllString(s, "${1}[REDACTED]${3}")
+	s = sensitiveQueryPattern.ReplaceAllString(s, "${1}[REDACTED]")
+	s = sensitiveCookiePattern.ReplaceAllString(s, "${1}=[REDACTED]")
+	return strings.TrimSpace(whitespacePattern.ReplaceAllString(s, " "))
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+
+	runes := []rune(s)
+	return string(runes[:maxRunes]) + "..."
+}
+
+func abnormalPageSnippet(body []byte, reason string) string {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		return ""
+	}
+
+	const contextBytes = 80
+	const maxSnippetRunes = 240
+
+	start, end := 0, len(trimmed)
+	if reason != "" {
+		lowerTrimmed := strings.ToLower(trimmed)
+		if idx := strings.Index(lowerTrimmed, strings.ToLower(reason)); idx >= 0 && idx < len(trimmed) {
+			start = idx - contextBytes
+			if start < 0 {
+				start = 0
+			}
+			end = idx + len(reason) + contextBytes
+			if end > len(trimmed) {
+				end = len(trimmed)
+			}
+		} else if end > maxSnippetRunes*2 {
+			end = maxSnippetRunes * 2
+		}
+	} else if end > maxSnippetRunes*2 {
+		end = maxSnippetRunes * 2
+	}
+
+	for start > 0 && !utf8.RuneStart(trimmed[start]) {
+		start--
+	}
+	for end < len(trimmed) && !utf8.RuneStart(trimmed[end]) {
+		end++
+	}
+
+	return truncateRunes(sanitizePageText(trimmed[start:end]), maxSnippetRunes)
+}
+
+func logAbnormalPageDiagnostics(logger *zap.Logger, pageType, targetURL, reason string, body []byte) {
+	if logger == nil {
+		return
+	}
+
+	title, _ := extractHTMLTitle(string(body))
+	title = truncateRunes(sanitizePageText(title), 120)
+	snippet := abnormalPageSnippet(body, reason)
+
+	logger.Warn("abnormal page response detected",
+		zap.String("page_type", pageType),
+		zap.String("url", sanitizePageText(targetURL)),
+		zap.String("reason", reason),
+		zap.Int("body_bytes", len(body)),
+		zap.String("title", title),
+		zap.String("snippet", snippet),
+	)
 }
 
 func abnormalTorrentListPageReason(body []byte) (string, bool) {

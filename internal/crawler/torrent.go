@@ -338,6 +338,7 @@ func (c *TorrentCrawler) fetchTorrentListPage(page int) ([]TorrentListItem, erro
 	if len(items) == 0 {
 		if reason, ok := abnormalTorrentListPageReason(body); ok {
 			reason = enrichAbnormalReasonWithAPIProbe(reason, c.client, c.logger)
+			logAbnormalPageDiagnostics(c.logger, "torrent_list", url, reason, body)
 			return nil, fmt.Errorf("torrent list page abnormal: %s: %w", reason, ErrAbnormalPage)
 		}
 	}
@@ -371,6 +372,7 @@ func (c *TorrentCrawler) processTorrentsForGallery(ctx context.Context, gid int,
 
 	if reason, ok := suspectedAbnormalWebPageReason(body); ok {
 		reason = enrichAbnormalReasonWithAPIProbe(reason, c.client, c.logger)
+		logAbnormalPageDiagnostics(c.logger, "gallery_torrents", url, reason, body)
 		return 0, fmt.Errorf("torrent page abnormal: %s: %w", reason, ErrAbnormalPage)
 	}
 

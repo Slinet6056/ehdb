@@ -3,6 +3,7 @@ package crawler
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -265,5 +266,97 @@ func TestIsTemporaryBanError(t *testing.T) {
 				t.Fatalf("unexpected temporary ban result: got %v want %v", got, tt.wantHit)
 			}
 		})
+	}
+}
+
+func TestSuspectedAbnormalWebPageReason(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		wantOk     bool
+		wantReason string
+	}{
+		{
+			name:   "normal torrent page with just a moment in filename",
+			body:   `<html><head><title>Torrent Download</title></head><body><div id="torrentinfo">http://ehtracker.org/4389953/announce<td>[Artist] Just a Moment [English].zip</td></div></body></html>`,
+			wantOk: false,
+		},
+		{
+			name:   "normal gallery page with generic markers in body",
+			body:   `<html><head><title>E-Hentai Galleries</title></head><body><div class="searchnav"></div><div class="glink">Attention Required: Access Denied Captcha</div></body></html>`,
+			wantOk: false,
+		},
+		{
+			name:   "titleless EH torrent fragment with just a moment",
+			body:   `<form>http://ehtracker.org/4389953/announce<a>Just a Moment.zip</a></form>`,
+			wantOk: false,
+		},
+		{
+			name:       "cloudflare just a moment title",
+			body:       `<html><head><title>Just a moment...</title></head><body>Please wait</body></html>`,
+			wantOk:     true,
+			wantReason: "just a moment",
+		},
+		{
+			name:       "cloudflare attention required title",
+			body:       `<html><head><title>Attention Required! | Cloudflare</title></head><body>Blocked</body></html>`,
+			wantOk:     true,
+			wantReason: "attention required",
+		},
+		{
+			name:       "cloudflare cf_chl_opt marker",
+			body:       `<html><head><title>E-Hentai</title></head><body><script>window._cf_chl_opt={};</script></body></html>`,
+			wantOk:     true,
+			wantReason: "cf_chl_opt",
+		},
+		{
+			name:       "plain text access denied",
+			body:       `Access denied`,
+			wantOk:     true,
+			wantReason: "access denied",
+		},
+		{
+			name:   "temporary IP ban",
+			body:   `Your IP address has been temporarily banned. (The ban expires in 4 minutes and 58 seconds)`,
+			wantOk: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reason, ok := suspectedAbnormalWebPageReason([]byte(tt.body))
+			if ok != tt.wantOk {
+				t.Fatalf("unexpected abnormal result: got (%q, %v) want ok=%v", reason, ok, tt.wantOk)
+			}
+			if tt.wantReason != "" && reason != tt.wantReason {
+				t.Fatalf("unexpected reason: got %q want %q", reason, tt.wantReason)
+			}
+		})
+	}
+}
+
+func TestSanitizePageTextAndSnippet(t *testing.T) {
+	raw := `<html><title>Just a moment...</title><body>
+		http://ehtracker.org/4389953/0123456789abcdef0123456789abcdef/announce
+		https://exhentai.org/torrent.php?gid=4389953&p=secretpasskey123&key=mykey
+		Cookie: ipb_member_id=12345; ipb_pass_hash=deadbeef; igneous=secretigneous
+	</body></html>`
+
+	sanitized := sanitizePageText(raw)
+	for _, secret := range []string{"0123456789abcdef0123456789abcdef", "secretpasskey123", "mykey", "12345", "deadbeef", "secretigneous"} {
+		if strings.Contains(sanitized, secret) {
+			t.Fatalf("expected secret %q to be redacted in %q", secret, sanitized)
+		}
+	}
+	if !strings.Contains(sanitized, "http://ehtracker.org/4389953/[REDACTED]/announce") {
+		t.Fatalf("expected tracker passkey to be redacted, got %q", sanitized)
+	}
+
+	snippet := abnormalPageSnippet([]byte(raw), "just a moment")
+	if !strings.Contains(snippet, "Just a moment...") {
+		t.Fatalf("expected snippet to contain matched context, got %q", snippet)
+	}
+	if strings.Contains(snippet, "0123456789abcdef0123456789abcdef") {
+		t.Fatalf("expected snippet to redact passkey, got %q", snippet)
 	}
 }

@@ -82,9 +82,11 @@ func (c *GalleryCrawler) GetPages(next string, expunged bool) ([]GalleryListItem
 	if len(items) == 0 {
 		if reason, ok := abnormalGalleryListPageReason(body); ok {
 			reason = enrichAbnormalReasonWithAPIProbe(reason, c.client, c.logger)
+			logAbnormalPageDiagnostics(c.logger, "gallery_list", url, reason, body)
 			return nil, fmt.Errorf("gallery list page abnormal: %s: %w", reason, ErrAbnormalPage)
 		}
 
+		logAbnormalPageDiagnostics(c.logger, "gallery_list", url, "no parseable items", body)
 		return nil, fmt.Errorf("gallery list page returned no parseable items: %w", ErrAbnormalPage)
 	}
 
