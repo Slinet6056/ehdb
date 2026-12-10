@@ -196,6 +196,14 @@ func abnormalGalleryListPageReason(body []byte) (string, bool) {
 	return "", false
 }
 
+func isEHPageTitle(lowerTitle string) bool {
+	return strings.HasSuffix(lowerTitle, "- exhentai.org") ||
+		strings.HasSuffix(lowerTitle, "- e-hentai.org") ||
+		strings.HasSuffix(lowerTitle, "- e-hentai galleries") ||
+		lowerTitle == "e-hentai galleries" ||
+		lowerTitle == "exhentai.org"
+}
+
 func suspectedAbnormalWebPageReason(body []byte) (string, bool) {
 	trimmed := strings.TrimSpace(string(body))
 	if trimmed == "" {
@@ -222,6 +230,10 @@ func suspectedAbnormalWebPageReason(body []byte) (string, bool) {
 		}
 	}
 
+	if hasNormalEHPageStructure(lowerContent) {
+		return "", false
+	}
+
 	challengeTitleMarkers := []string{
 		"attention required",
 		"just a moment",
@@ -231,6 +243,9 @@ func suspectedAbnormalWebPageReason(body []byte) (string, bool) {
 
 	if title, hasTitle := extractHTMLTitle(trimmed); hasTitle {
 		lowerTitle := strings.ToLower(title)
+		if isEHPageTitle(lowerTitle) {
+			return "", false
+		}
 		for _, marker := range challengeTitleMarkers {
 			if strings.Contains(lowerTitle, marker) {
 				return marker, true
@@ -239,11 +254,9 @@ func suspectedAbnormalWebPageReason(body []byte) (string, bool) {
 		return "", false
 	}
 
-	if !hasNormalEHPageStructure(lowerContent) {
-		for _, marker := range challengeTitleMarkers {
-			if strings.Contains(lowerContent, marker) {
-				return marker, true
-			}
+	for _, marker := range challengeTitleMarkers {
+		if strings.Contains(lowerContent, marker) {
+			return marker, true
 		}
 	}
 

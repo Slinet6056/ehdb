@@ -282,6 +282,16 @@ func TestSuspectedAbnormalWebPageReason(t *testing.T) {
 			wantOk: false,
 		},
 		{
+			name:   "normal torrent page with just a momentary in HTML title",
+			body:   `<html lang="en"><head><title>Torrents for [Tatsuno koko]It Was Just a Momentary Lapse in Judgment. [ Mahou Tsukai no Yoru ) - ExHentai.org</title></head><body><div>http://ehtracker.org/4389953/announce</div></body></html>`,
+			wantOk: false,
+		},
+		{
+			name:   "normal EH page title with just a moment even without torrent structure",
+			body:   `<html lang="en"><head><title>Torrents for It Was Just a Momentary Lapse - ExHentai.org</title></head><body><p>Empty</p></body></html>`,
+			wantOk: false,
+		},
+		{
 			name:   "normal gallery page with generic markers in body",
 			body:   `<html><head><title>E-Hentai Galleries</title></head><body><div class="searchnav"></div><div class="glink">Attention Required: Access Denied Captcha</div></body></html>`,
 			wantOk: false,
