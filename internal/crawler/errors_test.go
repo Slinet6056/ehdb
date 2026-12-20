@@ -248,6 +248,16 @@ func TestIsTemporaryBanError(t *testing.T) {
 			wantHit: true,
 		},
 		{
+			name:    "this ip excessive pageloads ban without parentheses",
+			err:     errors.New("gallery list page abnormal: This IP address has been temporarily banned for excessive pageloads which indicates that you are using automated mirroring/harvesting software or share the IP address with someone who does. The ban expires in 4 minutes and 49 seconds: abnormal page response"),
+			wantHit: true,
+		},
+		{
+			name:    "ip address embedded before temporarily banned",
+			err:     errors.New("gallery list page abnormal: Your IP address 1.2.3.4 has been temporarily banned for excessive pageloads. The ban expires in 4 minutes and 49 seconds: abnormal page response"),
+			wantHit: true,
+		},
+		{
 			name:    "cloudflare challenge only",
 			err:     errors.New("torrent page abnormal: cloudflare: abnormal page response"),
 			wantHit: false,
@@ -330,6 +340,18 @@ func TestSuspectedAbnormalWebPageReason(t *testing.T) {
 			body:   `Your IP address has been temporarily banned. (The ban expires in 4 minutes and 58 seconds)`,
 			wantOk: true,
 		},
+		{
+			name:       "HTML wrapped excessive pageloads IP ban without parentheses",
+			body:       `<html><head></head><body>This IP address has been temporarily banned for excessive pageloads which indicates that you are using automated mirroring/harvesting software or share the IP address with someone who does. The ban expires in 4 minutes and 49 seconds</body></html>`,
+			wantOk:     true,
+			wantReason: `This IP address has been temporarily banned for excessive pageloads which indicates that you are using automated mirroring/harvesting software or share the IP address with someone who does. The ban expires in 4 minutes and 49 seconds`,
+		},
+		{
+			name:       "IP address included before temporarily banned",
+			body:       `<html><head></head><body>Your IP address 1.2.3.4 has been temporarily banned for excessive pageloads which indicates that you are using automated mirroring/harvesting software or share the IP address with someone who does. The ban expires in 4 minutes and 49 seconds</body></html>`,
+			wantOk:     true,
+			wantReason: `Your IP address 1.2.3.4 has been temporarily banned for excessive pageloads which indicates that you are using automated mirroring/harvesting software or share the IP address with someone who does. The ban expires in 4 minutes and 49 seconds`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -368,5 +390,72 @@ func TestSanitizePageTextAndSnippet(t *testing.T) {
 	}
 	if strings.Contains(snippet, "0123456789abcdef0123456789abcdef") {
 		t.Fatalf("expected snippet to redact passkey, got %q", snippet)
+	}
+}
+
+func TestParseIPBanDuration(t *testing.T) {
+	tests := []struct {
+		name     string
+		errMsg   string
+		wantDur  time.Duration
+		wantBool bool
+	}{
+		{
+			name:     "parenthesized api ban message",
+			errMsg:   "unmarshal response: invalid character (response body: Your IP address has been temporarily banned. (The ban expires in 4 minutes and 58 seconds))",
+			wantDur:  4*time.Minute + 58*time.Second,
+			wantBool: true,
+		},
+		{
+			name:     "unparenthesized gallery list ban message",
+			errMsg:   "gallery list page abnormal: This IP address has been temporarily banned for excessive pageloads which indicates that you are using automated mirroring/harvesting software or share the IP address with someone who does. The ban expires in 4 minutes and 49 seconds: abnormal page response",
+			wantDur:  4*time.Minute + 49*time.Second,
+			wantBool: true,
+		},
+		{
+			name:     "html wrapped ban message without parentheses",
+			errMsg:   "<html><head></head><body>Your IP address 1.2.3.4 has been temporarily banned for excessive pageloads. The ban expires in 1 hour, 2 minutes and 3 seconds</body></html>",
+			wantDur:  1*time.Hour + 2*time.Minute + 3*time.Second,
+			wantBool: true,
+		},
+		{
+			name:     "days hours minutes seconds",
+			errMsg:   "IP has been TEMPORARILY BANNED. The ban expires in 1 day, 2 hours, 3 minutes and 4 seconds.",
+			wantDur:  26*time.Hour + 3*time.Minute + 4*time.Second,
+			wantBool: true,
+		},
+		{
+			name:     "seconds only",
+			errMsg:   "gallery list page abnormal: This IP address has been temporarily banned. The ban expires in 45 seconds: abnormal page response",
+			wantDur:  45 * time.Second,
+			wantBool: true,
+		},
+		{
+			name:     "api probe enriched ban message",
+			errMsg:   "gallery list page abnormal: checking your browser before accessing (api probe: This IP address has been temporarily banned. The ban expires in 4 minutes and 22 seconds): abnormal page response",
+			wantDur:  4*time.Minute + 22*time.Second,
+			wantBool: true,
+		},
+		{
+			name:     "missing temporarily banned phrase",
+			errMsg:   "gallery list page abnormal: ban expires in 4 minutes and 49 seconds: abnormal page response",
+			wantDur:  0,
+			wantBool: false,
+		},
+		{
+			name:     "missing duration numbers",
+			errMsg:   "Your IP address has been temporarily banned. The ban expires in soon",
+			wantDur:  0,
+			wantBool: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotDur, gotBool := parseIPBanDuration(tt.errMsg)
+			if gotBool != tt.wantBool || gotDur != tt.wantDur {
+				t.Fatalf("parseIPBanDuration(%q) = (%v, %v), want (%v, %v)", tt.errMsg, gotDur, gotBool, tt.wantDur, tt.wantBool)
+			}
+		})
 	}
 }

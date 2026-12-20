@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/slinet/ehdb/internal/config"
 	"go.uber.org/zap"
@@ -112,5 +113,50 @@ func TestGalleryCrawlerGetPagesEnrichesAbnormalPageWithAPIBanProbe(t *testing.T)
 	}
 	if !strings.Contains(message, "ban expires in 4 minutes and 58 seconds") {
 		t.Fatalf("expected ban expiry in error, got %q", message)
+	}
+}
+
+func TestGalleryCrawlerGetPagesPreservesTemporaryBanDurationForRetry(t *testing.T) {
+	apiProbeCalled := false
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api.php" {
+			apiProbeCalled = true
+		}
+		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		_, _ = w.Write([]byte("<html><head></head><body>This IP address has been temporarily banned for excessive pageloads which indicates that you are using automated mirroring/harvesting software or share the IP address with someone who does. The ban expires in 4 minutes and 49 seconds</body></html>"))
+	}))
+	defer server.Close()
+
+	hostURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+
+	crawler := &GalleryCrawler{
+		client: &Client{httpClient: server.Client(), host: hostURL.Host, cookies: map[string]string{}},
+		cfg:    &config.CrawlerConfig{Host: hostURL.Host},
+		logger: zap.NewNop(),
+	}
+
+	_, err = crawler.GetPages("", false)
+	if err == nil {
+		t.Fatal("expected abnormal page error, got nil")
+	}
+
+	if !errors.Is(err, ErrAbnormalPage) {
+		t.Fatalf("expected ErrAbnormalPage, got %v", err)
+	}
+
+	if apiProbeCalled {
+		t.Fatal("expected API ban probe to be skipped when page already reports temporary IP ban")
+	}
+
+	duration, ok := parseIPBanDuration(err.Error())
+	if !ok {
+		t.Fatalf("expected parseIPBanDuration to match error %q", err.Error())
+	}
+	want := 4*time.Minute + 49*time.Second
+	if duration != want {
+		t.Fatalf("unexpected ban duration: got %v want %v", duration, want)
 	}
 }

@@ -402,9 +402,10 @@ func (c *Client) Get(url string) ([]byte, error) {
 		return nil, fmt.Errorf("read body: %w", err)
 	}
 
-	// If FlareSolverr is configured and the response looks like a Cloudflare challenge, retry through it
+	// If FlareSolverr is configured and the response looks like a Cloudflare challenge, retry through it.
+	// Skip FlareSolverr for temporary IP bans since retrying from the same IP cannot bypass a ban.
 	if c.flareSolverrEnabled && c.flareSolverrURL != "" {
-		if _, isCF := suspectedAbnormalWebPageReason(body); isCF {
+		if _, isCF := suspectedAbnormalWebPageReason(body); isCF && !isTemporaryBanBody(body) {
 			if err := c.updateCookies(resp); err != nil {
 				return nil, err
 			}

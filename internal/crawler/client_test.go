@@ -394,6 +394,43 @@ func TestClientValidateResponseRejectsExistingMysteryIgneousOnEmptyHTMLShell(t *
 	}
 }
 
+func TestClientGetSkipsFlareSolverrOnTemporaryIPBan(t *testing.T) {
+	t.Helper()
+
+	flareSolverrCalled := false
+	flareSolverr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flareSolverrCalled = true
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer flareSolverr.Close()
+
+	banBody := "This IP address has been temporarily banned for excessive pageloads which indicates that you are using automated mirroring/harvesting software or share the IP address with someone who does. The ban expires in 4 minutes and 49 seconds"
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		_, _ = w.Write([]byte(banBody))
+	}))
+	defer origin.Close()
+
+	client := &Client{
+		httpClient:          origin.Client(),
+		host:                "exhentai.org",
+		cookies:             map[string]string{},
+		flareSolverrEnabled: true,
+		flareSolverrURL:     flareSolverr.URL,
+	}
+
+	body, err := client.Get(origin.URL)
+	if err != nil {
+		t.Fatalf("expected origin body without error, got %v", err)
+	}
+	if flareSolverrCalled {
+		t.Fatal("expected FlareSolverr not to be called on temporary IP ban")
+	}
+	if string(body) != banBody {
+		t.Fatalf("unexpected body: got %q want %q", string(body), banBody)
+	}
+}
+
 func setCookiesFilePathForTest(t *testing.T, path string) {
 	t.Helper()
 

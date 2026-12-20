@@ -66,17 +66,24 @@ func transientBackoff(attempt int, retryAfter time.Duration) time.Duration {
 	return backoff
 }
 
+var (
+	banExpiryPattern = regexp.MustCompile(`(?i)ban expires in\s+([^)<\r\n:.]+)`)
+	banDayPattern    = regexp.MustCompile(`(?i)(\d+)\s+day`)
+	banHourPattern   = regexp.MustCompile(`(?i)(\d+)\s+hour`)
+	banMinutePattern = regexp.MustCompile(`(?i)(\d+)\s+minute`)
+	banSecondPattern = regexp.MustCompile(`(?i)(\d+)\s+second`)
+)
+
 // parseIPBanDuration parses the remaining time of an IP ban
 // Supports formats like: "59 minutes and 43 seconds", "1 hour and 30 minutes", "45 seconds"
 func parseIPBanDuration(errMsg string) (time.Duration, bool) {
 	// Check if the message contains ban information
-	if !strings.Contains(errMsg, "temporarily banned") {
+	if !strings.Contains(strings.ToLower(errMsg), "temporarily banned") {
 		return 0, false
 	}
 
-	// Extract "The ban expires in X" part
-	banPattern := regexp.MustCompile(`ban expires in (.+?)\)`)
-	matches := banPattern.FindStringSubmatch(errMsg)
+	// Extract "ban expires in X" part regardless of whether it is parenthesized
+	matches := banExpiryPattern.FindStringSubmatch(errMsg)
 	if len(matches) < 2 {
 		return 0, false
 	}
@@ -84,25 +91,29 @@ func parseIPBanDuration(errMsg string) (time.Duration, bool) {
 	durationStr := matches[1]
 	var totalDuration time.Duration
 
+	// Parse days
+	if dayMatch := banDayPattern.FindStringSubmatch(durationStr); len(dayMatch) >= 2 {
+		if days, err := strconv.Atoi(dayMatch[1]); err == nil {
+			totalDuration += time.Duration(days) * 24 * time.Hour
+		}
+	}
+
 	// Parse hours
-	hourPattern := regexp.MustCompile(`(\d+)\s+hour`)
-	if hourMatch := hourPattern.FindStringSubmatch(durationStr); len(hourMatch) >= 2 {
+	if hourMatch := banHourPattern.FindStringSubmatch(durationStr); len(hourMatch) >= 2 {
 		if hours, err := strconv.Atoi(hourMatch[1]); err == nil {
 			totalDuration += time.Duration(hours) * time.Hour
 		}
 	}
 
 	// Parse minutes
-	minutePattern := regexp.MustCompile(`(\d+)\s+minute`)
-	if minuteMatch := minutePattern.FindStringSubmatch(durationStr); len(minuteMatch) >= 2 {
+	if minuteMatch := banMinutePattern.FindStringSubmatch(durationStr); len(minuteMatch) >= 2 {
 		if minutes, err := strconv.Atoi(minuteMatch[1]); err == nil {
 			totalDuration += time.Duration(minutes) * time.Minute
 		}
 	}
 
 	// Parse seconds
-	secondPattern := regexp.MustCompile(`(\d+)\s+second`)
-	if secondMatch := secondPattern.FindStringSubmatch(durationStr); len(secondMatch) >= 2 {
+	if secondMatch := banSecondPattern.FindStringSubmatch(durationStr); len(secondMatch) >= 2 {
 		if seconds, err := strconv.Atoi(secondMatch[1]); err == nil {
 			totalDuration += time.Duration(seconds) * time.Second
 		}

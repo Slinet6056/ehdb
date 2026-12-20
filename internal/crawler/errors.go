@@ -96,7 +96,7 @@ func (e *PartialBackfillError) Unwrap() error {
 }
 
 var (
-	temporaryBanPattern    = regexp.MustCompile(`(?i)your ip address has been temporarily banned.*?ban expires in [^<\n]+`)
+	temporaryBanPattern    = regexp.MustCompile(`(?is)(?:(?:your|this)\s+ip address[^<\r\n]*?|has been\s+)?temporarily banned.*?ban expires in [^<\r\n]+`)
 	titleTagPattern        = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 	whitespacePattern      = regexp.MustCompile(`\s+`)
 	trackerPasskeyPattern  = regexp.MustCompile(`(?i)(https?://[^/\s"'<>]*ehtracker\.org/\d+/)([0-9a-f]{16,})(/announce)`)
@@ -114,7 +114,22 @@ func extractTemporaryBanMessage(content string) (string, bool) {
 		return "", false
 	}
 
-	return strings.TrimSpace(match), true
+	return strings.TrimSpace(whitespacePattern.ReplaceAllString(match, " ")), true
+}
+
+func isTemporaryBanBody(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+
+	if _, ok := extractTemporaryBanMessage(string(body)); ok {
+		return true
+	}
+
+	lowerContent := strings.ToLower(string(body))
+	return strings.Contains(lowerContent, "your ip address has been temporarily banned") ||
+		strings.Contains(lowerContent, "this ip address has been temporarily banned") ||
+		strings.Contains(lowerContent, "ban expires in")
 }
 
 func isTemporaryBanError(err error) bool {
@@ -217,6 +232,7 @@ func suspectedAbnormalWebPageReason(body []byte) (string, bool) {
 	lowerContent := strings.ToLower(trimmed)
 	unambiguousMarkers := []string{
 		"your ip address has been temporarily banned",
+		"this ip address has been temporarily banned",
 		"ban expires in",
 		"checking your browser before accessing",
 		"cf-browser-verification",

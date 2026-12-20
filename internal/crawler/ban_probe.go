@@ -44,6 +44,10 @@ func probeAPITemporaryBan(client *Client, logger *zap.Logger) (string, bool) {
 }
 
 func enrichAbnormalReasonWithAPIProbe(reason string, client *Client, logger *zap.Logger) string {
+	if _, alreadyBan := extractTemporaryBanMessage(reason); alreadyBan {
+		return reason
+	}
+
 	apiReason, ok := probeAPITemporaryBan(client, logger)
 	if !ok {
 		return reason
