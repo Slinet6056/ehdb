@@ -1,16 +1,31 @@
 version: 2
+# These three groups are eligible for automatic merging after CI.
 updates:
   - package-ecosystem: "gomod"
     directory: "/"
     schedule:
-      interval: "daily"
+      interval: "weekly"
+      day: "monday"
+    allow:
+      - dependency-type: "all"
+    groups:
+      go-dependencies:
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "monday"
+    groups:
+      docker-dependencies:
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "monday"
+    groups:
+      github-actions:
+        update-types: ["minor", "patch"]

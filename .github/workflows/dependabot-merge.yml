@@ -1,0 +1,70 @@
+name: Merge Dependabot updates
+
+on:
+  workflow_run:
+    workflows: ["Docker Publish"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/docker-publish.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.pull_requests[0].base.ref == 'master'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      # Never check out or execute PR code in this privileged workflow.
+      - name: Verify checks and Dependabot metadata
+        id: verify
+        run: |
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" |
+            jq -e '[.jobs[] | select(.conclusion == "success") | .name] | contains(["test", "build"])'
+          gh api "repos/$GH_REPO/pulls/$PR" |
+            jq -e --arg sha "$SHA" --arg repo "$GH_REPO" '
+              .state == "open" and .draft == false and .base.ref == "master" and
+              .user.login == "dependabot[bot]" and .head.repo.full_name == $repo and
+              .head.sha == $sha and .commits == 1'
+          gh api "repos/$GH_REPO/commits/$SHA" | ruby -rjson -ryaml -e '
+            commit = JSON.parse(STDIN.read)
+            abort unless commit.dig("author", "login") == "dependabot[bot]" &&
+                         commit.dig("commit", "verification", "verified")
+            metadata = commit.dig("commit", "message")[/^---\nupdated-dependencies:.*?^\.\.\.$/m]
+            exit unless metadata
+            deps = YAML.safe_load(metadata).fetch("updated-dependencies")
+            groups = %w[go-dependencies docker-dependencies github-actions]
+            types = %w[version-update:semver-minor version-update:semver-patch]
+            eligible = deps.any? && deps.all? do |dep|
+              type = dep["update-type"]
+              type ? types.include?(type) : groups.include?(dep["dependency-group"])
+            end
+            puts "eligible=#{eligible}"
+          ' >> "$GITHUB_OUTPUT"
+
+      - name: Merge the tested revision
+        if: steps.verify.outputs.eligible == 'true'
+        run: |
+          gh api --method PUT "repos/$GH_REPO/pulls/$PR/merge" -f sha="$SHA" -f merge_method=squash |
+            jq -e .merged
+
+      # GITHUB_TOKEN merges do not trigger the normal push workflow.
+      - name: Publish the updated master image
+        if: steps.verify.outputs.eligible == 'true'
+        run: gh workflow run docker-publish.yml --ref master
