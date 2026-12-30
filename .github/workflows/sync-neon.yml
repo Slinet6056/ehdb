@@ -1,0 +1,129 @@
+# Temporary migration check. Run compare, then sync with NEON_DATABASE_URL set.
+# Set the repository variable NEON_SYNC_ENABLED=true to schedule runs. Remove it to pause.
+name: Sync Neon and compare
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        type: choice
+        description: Shadow task (compare does not crawl or write)
+        default: compare
+        options: [compare, sync, backfill, resync]
+  schedule:
+    - cron: "42 3,9,15,21 * * *"
+    - cron: "42 0 * * 1"
+    - cron: "42 16 2 * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: neon-shadow
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'workflow_dispatch' || vars.NEON_SYNC_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    outputs:
+      task: ${{ steps.plan.outputs.task }}
+      end: ${{ steps.plan.outputs.end }}
+    steps:
+      - id: plan
+        env:
+          TASK: ${{ inputs.task || (github.event.schedule == '42 16 2 * *' && 'resync') || (github.event.schedule == '42 0 * * 1' && 'backfill') || 'sync' }}
+        run: |
+          case "$TASK" in
+            compare|sync|backfill|resync) ;;
+            *) exit 1 ;;
+          esac
+          echo "task=$TASK" >> "$GITHUB_OUTPUT"
+          echo "end=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+  crawl:
+    needs: plan
+    if: needs.plan.outputs.task != 'compare'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      max-parallel: 1
+      matrix:
+        part: ${{ fromJSON(needs.plan.outputs.task == 'resync' && '[0,1,2,3,4,5]' || '[0]') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go build -o bin/ehdb-sync ./cmd/sync
+      - uses: 1password/install-cli-action@v4
+        if: vars.OP_COOKIES_SECRET_REFERENCE != ''
+      - name: Read crawler cookies without updating the primary session
+        if: vars.OP_COOKIES_SECRET_REFERENCE != ''
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          OP_COOKIES_SECRET_REFERENCE: ${{ vars.OP_COOKIES_SECRET_REFERENCE }}
+        run: |
+          umask 077
+          EHENTAI_COOKIES_JSON=$(op read "$OP_COOKIES_SECRET_REFERENCE")
+          export EHENTAI_COOKIES_JSON
+          python3 .github/scripts/write_cookies_json.py
+      - name: Sync only to Neon
+        env:
+          TASK: ${{ needs.plan.outputs.task }}
+          END_TIME: ${{ needs.plan.outputs.end }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          EHENTAI_COOKIES: ${{ secrets.EHENTAI_COOKIES }}
+        run: python3 .github/scripts/neon_sync.py "$TASK" ${{ matrix.part }} "$END_TIME"
+      - if: always()
+        run: rm -f config.yaml cookies.json galleries.txt
+
+  mark-replaced:
+    needs: [plan, crawl]
+    if: needs.plan.outputs.task == 'resync'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go build -o bin/ehdb-sync ./cmd/sync
+      - env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: python3 .github/scripts/neon_sync.py mark
+      - if: always()
+        run: rm -f config.yaml
+
+  # Maintenance does not advance both cursors. Compare after the next incremental sync.
+  compare:
+    needs: [plan, crawl]
+    if: "!cancelled() && needs.plan.result == 'success' && (needs.plan.outputs.task == 'compare' || (needs.plan.outputs.task == 'sync' && needs.crawl.result == 'success'))"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Download current live release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3; do
+            gh release download live --pattern ehentai_db.dump --clobber && break
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep 30
+          done
+          chmod a+r ehentai_db.dump
+          sha256sum ehentai_db.dump >> "$GITHUB_STEP_SUMMARY"
+      - name: Restore reference data in isolated PostgreSQL 17
+        run: bash .github/scripts/restore_reference.sh
+      - name: Check Neon against the published snapshot
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: python3 .github/scripts/neon_sync.py compare
+      - if: always()
+        run: docker rm -fv ehdb-reference || true
