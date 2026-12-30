@@ -12,11 +12,11 @@ bin/
 # Test and coverage
 *.test
 *.out
-coverage.out
 
 # IDE and editors
 .vscode/
 .idea/
+.openidea/
 *.swp
 *.swo
 *~
