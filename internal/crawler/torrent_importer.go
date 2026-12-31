@@ -46,6 +46,11 @@ func NewTorrentImporter(cfg *config.CrawlerConfig, logger *zap.Logger) (*Torrent
 
 // ImportAll imports torrents from all galleries (heavy operation)
 func (ti *TorrentImporter) ImportAll(ctx context.Context) error {
+	state := syncState{host: ti.cfg.Host, task: "torrent-import"}
+	return state.run(ctx, func() error { return ti.importAll(ctx) })
+}
+
+func (ti *TorrentImporter) importAll(ctx context.Context) error {
 	ti.logger.Warn("starting torrent import - this may take a long time")
 
 	galleries, err := ti.loadGalleriesToImport(ctx)
@@ -98,6 +103,9 @@ func (ti *TorrentImporter) ImportAll(ctx context.Context) error {
 		zap.Int("succeeded", succeeded),
 		zap.Int("new_torrents", newTorrents),
 	)
+	if processed != succeeded {
+		return fmt.Errorf("torrent import failed for %d of %d galleries", processed-succeeded, processed)
+	}
 	return nil
 }
 
@@ -124,13 +132,12 @@ func (ti *TorrentImporter) loadGalleriesToImport(ctx context.Context) ([]torrent
 	for rows.Next() {
 		var gallery torrentImportGallery
 		if err := rows.Scan(&gallery.Gid, &gallery.Token, &gallery.Posted); err != nil {
-			ti.logger.Warn("failed to scan gallery", zap.Error(err))
-			continue
+			return nil, fmt.Errorf("scan gallery: %w", err)
 		}
 		galleries = append(galleries, gallery)
 	}
 
-	return galleries, nil
+	return galleries, rows.Err()
 }
 
 func buildTorrentImportGalleryQuery(cfg *config.CrawlerConfig) (string, []interface{}) {
@@ -241,7 +248,7 @@ func (ti *TorrentImporter) processGallery(ctx context.Context, gid int, token st
 	// Mark other galleries with same root_gid as replaced
 	if rootGid != 0 {
 		if err := ti.markReplacedGalleries(ctx, rootGid); err != nil {
-			ti.logger.Warn("failed to mark replaced galleries", zap.Int("root_gid", rootGid), zap.Error(err))
+			return newCount, fmt.Errorf("mark replaced galleries for root %d: %w", rootGid, err)
 		}
 	}
 
@@ -321,12 +328,12 @@ func (ti *TorrentImporter) getExistingTorrentHashes(ctx context.Context, gid int
 	for rows.Next() {
 		var hash string
 		if err := rows.Scan(&hash); err != nil {
-			continue
+			return nil, err
 		}
 		hashes = append(hashes, hash)
 	}
 
-	return hashes, nil
+	return hashes, rows.Err()
 }
 
 // saveTorrents saves torrents to database

@@ -23,11 +23,23 @@ func NewImporter(logger *zap.Logger) *Importer {
 	return &Importer{logger: logger}
 }
 
+// Maintenance jobs can encounter deleted galleries. Incremental jobs must
+// keep their cursors if an item on the current list could not be imported.
+func checkIncrementalMetadata(items []database.GalleryMetadata) error {
+	for _, item := range items {
+		if item.Error != "" {
+			return fmt.Errorf("gallery %d metadata: %s", item.Gid, item.Error)
+		}
+	}
+	return nil
+}
+
 // Import imports gallery metadata to database
 func (imp *Importer) Import(ctx context.Context, metadataList []database.GalleryMetadata, force bool) error {
 	imp.logger.Info("starting data import", zap.Int("count", len(metadataList)))
 
 	imported := 0
+	failed := 0
 
 	// Load existing galleries
 	existingGalleries, err := imp.loadGalleries(ctx)
@@ -51,6 +63,7 @@ func (imp *Importer) Import(ctx context.Context, metadataList []database.Gallery
 		postedInt, err := strconv.ParseInt(metadata.Posted, 10, 64)
 		if err != nil {
 			imp.logger.Error("failed to parse posted time", zap.Int("gid", metadata.Gid), zap.Error(err))
+			failed++
 			continue
 		}
 		posted := time.Unix(postedInt, 0).UTC()
@@ -70,6 +83,7 @@ func (imp *Importer) Import(ctx context.Context, metadataList []database.Gallery
 			err := imp.insertGallery(ctx, metadata, posted, filecount, rating, torrentcount, normalizedTags)
 			if err != nil {
 				imp.logger.Error("failed to insert gallery", zap.Int("gid", metadata.Gid), zap.Error(err))
+				failed++
 				continue
 			}
 
@@ -81,6 +95,7 @@ func (imp *Importer) Import(ctx context.Context, metadataList []database.Gallery
 			err := imp.updateGallery(ctx, metadata, posted, filecount, rating, torrentcount, normalizedTags)
 			if err != nil {
 				imp.logger.Error("failed to update gallery", zap.Int("gid", metadata.Gid), zap.Error(err))
+				failed++
 				continue
 			}
 
@@ -98,10 +113,13 @@ func (imp *Importer) Import(ctx context.Context, metadataList []database.Gallery
 	if imported > 0 {
 		imp.logger.Debug("refreshing statistics views")
 		if err := imp.refreshStats(ctx); err != nil {
-			imp.logger.Error("failed to refresh stats", zap.Error(err))
+			return err
 		}
 	}
 
+	if failed > 0 {
+		return fmt.Errorf("failed to import %d galleries", failed)
+	}
 	return nil
 }
 
@@ -129,7 +147,7 @@ func (imp *Importer) loadGalleries(ctx context.Context) (map[int]int64, error) {
 		galleries[gid] = posted
 	}
 
-	return galleries, nil
+	return galleries, rows.Err()
 }
 
 // insertGallery inserts a new gallery

@@ -121,7 +121,7 @@ jobs:
       - name: Export PostgreSQL database
         run: |
           echo "Exporting PostgreSQL database..."
-          PGPASSWORD=${{ secrets.POSTGRES_PASSWORD }} pg_dump -h ${{ secrets.POSTGRES_HOST }} \
+          PGPASSWORD=${{ secrets.POSTGRES_PASSWORD }} pg_dump --exclude-table=public.sync_state -h ${{ secrets.POSTGRES_HOST }} \
             -p ${{ secrets.POSTGRES_PORT }} -Fc -Z "zstd" \
             -U ${{ secrets.POSTGRES_USER }} -f ehentai_db.dump ${{ secrets.POSTGRES_DATABASE }}
 

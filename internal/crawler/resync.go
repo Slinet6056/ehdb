@@ -29,6 +29,11 @@ func NewResyncer(cfg *config.CrawlerConfig, logger *zap.Logger) *Resyncer {
 
 // Resync resyncs galleries from the last N hours
 func (r *Resyncer) Resync(ctx context.Context, hours int) error {
+	state := syncState{host: r.crawler.cfg.Host, task: "resync"}
+	return state.run(ctx, func() error { return r.resync(ctx, hours) })
+}
+
+func (r *Resyncer) resync(ctx context.Context, hours int) error {
 	r.logger.Info("starting resync", zap.Int("hours", hours))
 
 	pool := database.GetPool()
@@ -63,10 +68,12 @@ func (r *Resyncer) Resync(ctx context.Context, hours int) error {
 			Token string
 		}
 		if err := rows.Scan(&item.Gid, &item.Token); err != nil {
-			r.logger.Error("failed to scan gallery", zap.Error(err))
-			continue
+			return fmt.Errorf("scan gallery: %w", err)
 		}
 		gidTokens = append(gidTokens, item)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read galleries: %w", err)
 	}
 
 	r.logger.Info("found galleries to resync", zap.Int("count", len(gidTokens)))
@@ -105,8 +112,7 @@ func (r *Resyncer) Resync(ctx context.Context, hours int) error {
 			if errors.Is(err, ErrAuthRequired) {
 				return fmt.Errorf("auth failed while fetching metadata batch %d-%d: %w", i, end, err)
 			}
-			r.logger.Error("failed to fetch metadata batch", zap.Error(err))
-			continue
+			return fmt.Errorf("fetch metadata batch %d-%d: %w", i, end, err)
 		}
 
 		allMetadata = append(allMetadata, metadata...)

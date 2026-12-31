@@ -31,6 +31,11 @@ func NewFetcher(cfg *config.CrawlerConfig, logger *zap.Logger) *Fetcher {
 
 // Fetch fetches specific galleries by gid/token pairs
 func (f *Fetcher) Fetch(ctx context.Context, gidTokens []string) error {
+	state := syncState{host: f.crawler.cfg.Host, task: "fetch"}
+	return state.run(ctx, func() error { return f.fetch(ctx, gidTokens) })
+}
+
+func (f *Fetcher) fetch(ctx context.Context, gidTokens []string) error {
 	f.logger.Info("starting fetch", zap.Int("count", len(gidTokens)))
 
 	// Parse gid/token pairs
@@ -83,8 +88,7 @@ func (f *Fetcher) Fetch(ctx context.Context, gidTokens []string) error {
 			if errors.Is(err, ErrAuthRequired) {
 				return fmt.Errorf("auth failed while fetching metadata batch %d-%d: %w", i, end, err)
 			}
-			f.logger.Error("failed to fetch metadata batch", zap.Error(err))
-			continue
+			return fmt.Errorf("fetch metadata batch %d-%d: %w", i, end, err)
 		}
 
 		allMetadata = append(allMetadata, metadata...)

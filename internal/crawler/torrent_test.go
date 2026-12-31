@@ -132,3 +132,47 @@ func TestTorrentCrawlerParseTorrentsSanitizesInvalidUTF8(t *testing.T) {
 		t.Fatalf("expected sanitized uploader, got %q", torrent.Uploader)
 	}
 }
+
+func TestCollectTorrentItemsUsesListCursor(t *testing.T) {
+	// A previous detail page saved 2422689 even though the list only reached
+	// 2422647. The next scan must still find older IDs on subsequent pages.
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ids []int
+		switch r.URL.Query().Get("page") {
+		case "":
+			ids = []int{2422689, 2422688}
+		case "1":
+			ids = []int{2422688, 2422648, 2422647}
+		default:
+			t.Errorf("scanned beyond the cursor: %s", r.URL)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		for _, id := range ids {
+			fmt.Fprintf(w, `<a href="gallerytorrents.php?gid=123&t=0123456789&gtid=%d">link</a>`, id)
+		}
+	}))
+	defer server.Close()
+
+	host := server.Listener.Addr().String()
+	crawler := &TorrentCrawler{
+		client: &Client{httpClient: server.Client(), host: host, cookies: map[string]string{}},
+		cfg:    &config.CrawlerConfig{Host: host},
+		logger: zap.NewNop(),
+	}
+	existing := map[int]bool{2422689: true, 2423000: true}
+	items, next, err := crawler.collectTorrentItems(2422647, existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next != 2422689 || len(items) != 2 || items[0].Gtid != 2422688 || items[1].Gtid != 2422648 {
+		t.Fatalf("unexpected scan result: next=%d items=%v", next, items)
+	}
+
+	// Retrying after the writes but before the cursor was committed must
+	// advance to the same list position without processing any gallery twice.
+	items, next, err = crawler.collectTorrentItems(2422647, existing)
+	if err != nil || len(items) != 0 || next != 2422689 {
+		t.Fatalf("retry: next=%d items=%v err=%v", next, items, err)
+	}
+}

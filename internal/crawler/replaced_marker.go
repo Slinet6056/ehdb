@@ -22,6 +22,11 @@ func NewReplacedMarker(logger *zap.Logger) *ReplacedMarker {
 // MarkReplaced marks all replaced galleries
 // A gallery is marked as replaced if it has a root_gid and it's not the latest version
 func (rm *ReplacedMarker) MarkReplaced(ctx context.Context) error {
+	state := syncState{task: "mark-replaced"} // Database-wide, independent of the source site.
+	return state.run(ctx, func() error { return rm.markReplaced(ctx) })
+}
+
+func (rm *ReplacedMarker) markReplaced(ctx context.Context) error {
 	rm.logger.Info("starting to mark replaced galleries")
 
 	pool := database.GetPool()

@@ -160,7 +160,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "Exporting PostgreSQL database..."
-          PGPASSWORD=${{ env.POSTGRES_PASSWORD }} pg_dump -h 127.0.0.1 -Fc -Z "zstd" \
+          PGPASSWORD=${{ env.POSTGRES_PASSWORD }} pg_dump --exclude-table=public.sync_state -h 127.0.0.1 -Fc -Z "zstd" \
             -U ${{ env.POSTGRES_USER }} -f ehentai_db.dump ${{ env.POSTGRES_DATABASE }}
 
           # Verify dump file was created and is not empty

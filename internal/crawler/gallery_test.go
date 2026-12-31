@@ -160,3 +160,29 @@ func TestGalleryCrawlerGetPagesPreservesTemporaryBanDurationForRetry(t *testing.
 		t.Fatalf("unexpected ban duration: got %v want %v", duration, want)
 	}
 }
+
+func TestGetMetadatasRequiresEveryRequestedGallery(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{"reordered", `{"gmetadata":[{"gid":2},{"gid":1}]}`, false},
+		{"missing", `{"gmetadata":[{"gid":1}]}`, true},
+		{"duplicate", `{"gmetadata":[{"gid":1},{"gid":1}]}`, true},
+		{"api error", `{"error":"unavailable"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			crawler := GalleryCrawler{client: &Client{httpClient: server.Client(), host: server.Listener.Addr().String()}}
+			_, err := crawler.GetMetadatas([][2]interface{}{{1, "0123456789"}, {2, "abcdef0123"}})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("GetMetadatas error = %v, wantErr = %t", err, tc.wantErr)
+			}
+		})
+	}
+}

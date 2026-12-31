@@ -68,37 +68,51 @@ type TorrentListItem struct {
 
 // Sync synchronizes torrents from E-Hentai torrent list page
 func (c *TorrentCrawler) Sync(ctx context.Context) error {
-	c.logger.Info("starting torrent sync")
-
-	// Get last torrent ID
-	lastTorrentID, err := c.getLastTorrentID(ctx)
-	if err != nil {
-		return fmt.Errorf("get last torrent id: %w", err)
+	state := syncState{host: c.cfg.Host, task: taskTorrent}
+	if c.maxPages != 0 || c.search != "" || c.statusCode != "" {
+		state.task = taskTorrentManual
 	}
+	return state.run(ctx, func() error { return c.sync(ctx, &state) })
+}
 
-	if lastTorrentID > 0 {
-		c.logger.Info("got last torrent id", zap.Int("id", lastTorrentID))
-	} else {
-		c.logger.Info("no existing torrents, will fetch all")
+func (c *TorrentCrawler) sync(ctx context.Context, state *syncState) error {
+	after := int(state.cursor)
+	if state.task == taskTorrentManual && c.maxPages == 0 {
+		err := database.GetPool().QueryRow(ctx,
+			`SELECT cursor FROM public.sync_state WHERE host = $1 AND task = $2`,
+			c.cfg.Host, taskTorrent).Scan(&after)
+		if err != nil {
+			return fmt.Errorf("load torrent list cursor: %w", err)
+		}
 	}
-
-	// Get existing torrent IDs for deduplication
-	c.logger.Debug("loading existing torrent ids")
-	existingIDs, err := c.getExistingTorrentIDs(ctx)
+	c.logger.Info("starting torrent sync", zap.Int("after", after))
+	existing, err := c.getExistingTorrentIDs(ctx, after)
 	if err != nil {
 		return fmt.Errorf("get existing torrent ids: %w", err)
 	}
-	existingIDMap := make(map[int]bool)
-	for _, id := range existingIDs {
-		existingIDMap[id] = true
+
+	items, next, err := c.collectTorrentItems(after, existing)
+	if err != nil {
+		return err
 	}
 
-	// Fetch torrent list pages
-	var items []TorrentListItem
-	page := 0
-	finished := false
+	if len(items) == 0 {
+		c.logger.Info("no new torrents available")
+	} else if err := c.processTorrentItems(ctx, items); err != nil {
+		return err
+	}
 
-	for !finished {
+	if state.task == taskTorrent {
+		state.cursor = int64(next)
+	}
+	return nil
+}
+
+func (c *TorrentCrawler) collectTorrentItems(after int, existing map[int]bool) ([]TorrentListItem, int, error) {
+	next := after
+	var items []TorrentListItem
+
+	for page := 0; ; page++ {
 		c.logger.Debug("fetching torrent list page", zap.Int("page", page))
 
 		pageItems, err := Retry(RetryConfig{
@@ -110,7 +124,7 @@ func (c *TorrentCrawler) Sync(ctx context.Context) error {
 			return c.fetchTorrentListPage(page)
 		})
 		if err != nil {
-			return fmt.Errorf("fetch page %d: %w", page, err)
+			return nil, after, fmt.Errorf("fetch page %d: %w", page, err)
 		}
 
 		if len(pageItems) == 0 {
@@ -124,22 +138,22 @@ func (c *TorrentCrawler) Sync(ctx context.Context) error {
 			zap.Int("count", len(pageItems)),
 		)
 
-		// Filter items
+		finished := false
 		for _, item := range pageItems {
-			// Check if we should stop
-			if c.maxPages == 0 && item.Gtid <= lastTorrentID {
+			if item.Gtid <= after {
 				finished = true
-				break
+				continue
 			}
 
-			// Skip if already exists
-			if !existingIDMap[item.Gtid] {
+			// A detail page may have saved this ID before it appeared in our list.
+			next = max(next, item.Gtid)
+			if !existing[item.Gtid] {
 				items = append(items, item)
+				existing[item.Gtid] = true
 			}
 		}
 
-		page++
-		if c.maxPages > 0 && page >= c.maxPages {
+		if finished || (c.maxPages > 0 && page+1 >= c.maxPages) {
 			break
 		}
 
@@ -147,11 +161,10 @@ func (c *TorrentCrawler) Sync(ctx context.Context) error {
 		time.Sleep(time.Duration(c.cfg.PageDelaySeconds) * time.Second)
 	}
 
-	if len(items) == 0 {
-		c.logger.Info("no new torrents available")
-		return nil
-	}
+	return items, next, nil
+}
 
+func (c *TorrentCrawler) processTorrentItems(ctx context.Context, items []TorrentListItem) error {
 	c.logger.Info("found new torrents", zap.Int("count", len(items)))
 
 	// Group by gallery
@@ -194,8 +207,8 @@ func (c *TorrentCrawler) Sync(ctx context.Context) error {
 		}
 
 		// Mark as bytorrent
-		if err := c.markGalleriesByTorrent(ctx, gids); err != nil {
-			c.logger.Warn("failed to mark galleries as bytorrent", zap.Error(err))
+		if err := c.markGalleriesByTorrent(ctx, missingGids); err != nil {
+			return err
 		}
 	}
 
@@ -386,6 +399,12 @@ func (c *TorrentCrawler) processTorrentsForGallery(ctx context.Context, gid int,
 
 	rootGid, _ := strconv.Atoi(announceMatches[1])
 
+	// A retry skips torrent IDs that were already saved. Persist their
+	// gallery relationship before those IDs become visible.
+	if err := c.updateRootGid(ctx, gid, rootGid); err != nil {
+		return 0, fmt.Errorf("update root for gallery %d: %w", gid, err)
+	}
+
 	// Parse torrent information (only non-expunged for sync)
 	torrents := c.parseTorrents(body, rootGid)
 
@@ -413,11 +432,6 @@ func (c *TorrentCrawler) processTorrentsForGallery(ctx context.Context, gid int,
 			newCount = len(newTorrents)
 			c.logger.Debug("saved new torrents", zap.Int("gid", gid), zap.Int("root_gid", rootGid), zap.Int("count", newCount))
 		}
-	}
-
-	// Update root_gid
-	if err := c.updateRootGid(ctx, gid, rootGid); err != nil {
-		c.logger.Warn("failed to update root_gid", zap.Int("gid", gid), zap.Int("root_gid", rootGid), zap.Error(err))
 	}
 
 	if rootGid != gid {
@@ -514,8 +528,7 @@ func (c *TorrentCrawler) importMissingGalleries(ctx context.Context, items []Tor
 			if isTemporaryBanError(err) {
 				return fmt.Errorf("temporary ban detected while fetching metadata batch %d-%d: %w", i, end, err)
 			}
-			c.logger.Error("failed to fetch metadata batch", zap.Error(err))
-			continue
+			return fmt.Errorf("fetch metadata batch %d-%d: %w", i, end, err)
 		}
 
 		allMetadata = append(allMetadata, metadata...)
@@ -533,7 +546,7 @@ func (c *TorrentCrawler) importMissingGalleries(ctx context.Context, items []Tor
 		}
 	}
 
-	return nil
+	return checkIncrementalMetadata(allMetadata)
 }
 
 // GetMetadatas fetches metadata from E-Hentai API
@@ -549,46 +562,22 @@ func (c *TorrentCrawler) GetMetadatas(gidlist [][2]interface{}) ([]database.Gall
 
 // Database helper functions
 
-func (c *TorrentCrawler) getLastTorrentID(ctx context.Context) (int, error) {
-	pool := database.GetPool()
-	query := `SELECT id FROM torrent ORDER BY id DESC LIMIT 1`
-
-	c.logger.Debug("executing query", zap.String("sql", utils.FormatSQL(query)))
-
-	var id int
-	err := pool.QueryRow(ctx, query).Scan(&id)
-	if err != nil {
-		if err.Error() == "no rows in result set" {
-			return 0, nil
-		}
-		return 0, err
-	}
-
-	return id, nil
-}
-
-func (c *TorrentCrawler) getExistingTorrentIDs(ctx context.Context) ([]int, error) {
-	pool := database.GetPool()
-	query := `SELECT id FROM torrent`
-
-	c.logger.Debug("executing query", zap.String("sql", utils.FormatSQL(query)))
-
-	rows, err := pool.Query(ctx, query)
+func (c *TorrentCrawler) getExistingTorrentIDs(ctx context.Context, after int) (map[int]bool, error) {
+	rows, err := database.GetPool().Query(ctx, `SELECT id FROM torrent WHERE id > $1`, after)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var ids []int
+	ids := make(map[int]bool)
 	for rows.Next() {
 		var id int
 		if err := rows.Scan(&id); err != nil {
-			continue
+			return nil, err
 		}
-		ids = append(ids, id)
+		ids[id] = true
 	}
-
-	return ids, nil
+	return ids, rows.Err()
 }
 
 func (c *TorrentCrawler) getExistingGalleryIDs(ctx context.Context, gids []int) ([]int, error) {
@@ -614,12 +603,12 @@ func (c *TorrentCrawler) getExistingGalleryIDs(ctx context.Context, gids []int) 
 	for rows.Next() {
 		var gid int
 		if err := rows.Scan(&gid); err != nil {
-			continue
+			return nil, err
 		}
 		existingGids = append(existingGids, gid)
 	}
 
-	return existingGids, nil
+	return existingGids, rows.Err()
 }
 
 func (c *TorrentCrawler) getExistingTorrentHashes(ctx context.Context, gid int) ([]string, error) {
@@ -640,12 +629,12 @@ func (c *TorrentCrawler) getExistingTorrentHashes(ctx context.Context, gid int) 
 	for rows.Next() {
 		var hash string
 		if err := rows.Scan(&hash); err != nil {
-			continue
+			return nil, err
 		}
 		hashes = append(hashes, hash)
 	}
 
-	return hashes, nil
+	return hashes, rows.Err()
 }
 
 func (c *TorrentCrawler) saveTorrents(ctx context.Context, torrents []database.Torrent) error {

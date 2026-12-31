@@ -12,7 +12,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/slinet/ehdb/internal/config"
 	"github.com/slinet/ehdb/internal/database"
-	"github.com/slinet/ehdb/pkg/utils"
 	"go.uber.org/zap"
 )
 
@@ -41,9 +40,10 @@ func NewGalleryCrawler(cfg *config.CrawlerConfig, logger *zap.Logger) (*GalleryC
 
 // GalleryListItem represents a gallery item from the list page
 type GalleryListItem struct {
-	Gid    string
-	Token  string
-	Posted string
+	Gid        string
+	Token      string
+	Posted     string
+	postedUnix int64
 }
 
 const consecutiveOldPagesLimit = 3
@@ -124,42 +124,35 @@ func (c *GalleryCrawler) GetMetadatas(gidlist [][2]interface{}) ([]database.Gall
 		return nil, fmt.Errorf("unmarshal response: %w (response body: %s)", err, preview)
 	}
 
+	// A successful HTTP response may still be incomplete. Do not let a
+	// truncated or duplicated batch move a cursor past a missing gallery.
+	if len(response.Gmetadata) != len(gidlist) {
+		return nil, fmt.Errorf("expected %d galleries, received %d", len(gidlist), len(response.Gmetadata))
+	}
+	remaining := make(map[int]int, len(gidlist))
+	for _, metadata := range response.Gmetadata {
+		remaining[metadata.Gid]++
+	}
+	for _, pair := range gidlist {
+		gid, ok := pair[0].(int)
+		if !ok || remaining[gid] == 0 {
+			return nil, fmt.Errorf("missing metadata for gallery %v", pair[0])
+		}
+		remaining[gid]--
+	}
+
 	return response.Gmetadata, nil
 }
 
-// GetLastPosted retrieves the last posted timestamp from database
-func (c *GalleryCrawler) GetLastPosted(ctx context.Context) (int64, error) {
-	pool := database.GetPool()
-
-	query := `
-		SELECT EXTRACT(EPOCH FROM posted)::bigint
-		FROM gallery
-		WHERE bytorrent = false
-		ORDER BY posted DESC
-		LIMIT 1
-	`
-
-	c.logger.Debug("executing query",
-		zap.String("sql", utils.FormatSQL(query)),
-	)
-
-	var posted int64
-	err := pool.QueryRow(ctx, query).Scan(&posted)
-	if err != nil {
-		return 0, err
-	}
-
-	return posted, nil
+// Sync advances the list timestamp only after both passes and the import succeed.
+func (c *GalleryCrawler) Sync(ctx context.Context) error {
+	state := syncState{host: c.cfg.Host, task: taskGallery}
+	return state.run(ctx, func() error { return c.sync(ctx, &state) })
 }
 
-// Sync synchronizes galleries from E-Hentai
-func (c *GalleryCrawler) Sync(ctx context.Context) error {
-	c.logger.Info("starting gallery sync")
-
-	thresholdPosted, err := c.getSyncThreshold(ctx)
-	if err != nil {
-		return err
-	}
+func (c *GalleryCrawler) sync(ctx context.Context, state *syncState) error {
+	thresholdPosted := normalizePostedThreshold(state.cursor - int64(c.cfg.Offset)*3600)
+	c.logger.Info("starting gallery sync", zap.Int64("cursor", state.cursor), zap.Int64("threshold", thresholdPosted))
 
 	allItems, err := c.collectGalleryItems(thresholdPosted)
 	if err != nil {
@@ -185,10 +178,23 @@ func (c *GalleryCrawler) Sync(ctx context.Context) error {
 		return fmt.Errorf("import data: %w", err)
 	}
 
+	if err := checkIncrementalMetadata(allMetadata); err != nil {
+		return err
+	}
+
+	// Use the list time, even if the API reports a later timestamp.
+	for _, item := range allItems {
+		state.cursor = max(state.cursor, item.postedUnix)
+	}
 	return nil
 }
 
 func (c *GalleryCrawler) Backfill(ctx context.Context) error {
+	state := syncState{host: c.cfg.Host, task: "backfill"}
+	return state.run(ctx, func() error { return c.backfill(ctx) })
+}
+
+func (c *GalleryCrawler) backfill(ctx context.Context) error {
 	c.logger.Info("starting gallery backfill")
 
 	window, err := c.getBackfillWindow(ctx)
@@ -261,23 +267,6 @@ type backfillWindow struct {
 	startPosted int64
 	endPosted   int64
 	startNext   string
-}
-
-func (c *GalleryCrawler) getSyncThreshold(ctx context.Context) (int64, error) {
-	lastPosted, err := c.GetLastPosted(ctx)
-	if err != nil {
-		c.logger.Warn("failed to get last posted, starting from 0", zap.Error(err))
-		lastPosted = 0
-	}
-
-	c.logger.Info("got last posted time", zap.Int64("posted", lastPosted))
-
-	if c.cfg.Offset != 0 {
-		lastPosted -= int64(c.cfg.Offset * 3600)
-		c.logger.Info("applied offset", zap.Int64("new_posted", lastPosted))
-	}
-
-	return normalizePostedThreshold(lastPosted), nil
 }
 
 func (c *GalleryCrawler) getBackfillWindow(ctx context.Context) (backfillWindow, error) {
@@ -518,8 +507,7 @@ func (c *GalleryCrawler) fetchMetadataForItems(items []GalleryListItem) ([]datab
 			if errors.Is(err, ErrAuthRequired) {
 				return nil, fmt.Errorf("auth failed while fetching metadata batch %d-%d: %w", i, end, err)
 			}
-			c.logger.Error("failed to fetch metadata batch", zap.Error(err))
-			continue
+			return nil, fmt.Errorf("fetch metadata batch %d-%d: %w", i, end, err)
 		}
 
 		allMetadata = append(allMetadata, metadata...)
@@ -642,8 +630,7 @@ func (c *GalleryCrawler) fetchPages(expunged bool, lastPosted int64, endPosted i
 			// Parse posted time: "2024-01-01 12:00" -> timestamp
 			posted, err := c.parsePostedTime(item.Posted)
 			if err != nil {
-				c.logger.Warn("failed to parse posted time", zap.String("posted", item.Posted))
-				continue
+				return allItems, fmt.Errorf("parse gallery %s posted time: %w", item.Gid, err)
 			}
 
 			if posted >= lastPosted {
@@ -651,6 +638,7 @@ func (c *GalleryCrawler) fetchPages(expunged bool, lastPosted int64, endPosted i
 			}
 
 			if posted >= lastPosted && (endPosted == 0 || posted <= endPosted) {
+				item.postedUnix = posted
 				allItems = append(allItems, item)
 				pageHasRecentItems = true
 			}
