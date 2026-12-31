@@ -245,16 +245,16 @@ func (ti *TorrentImporter) processGallery(ctx context.Context, gid int, token st
 		}
 	}
 
-	// Mark other galleries with same root_gid as replaced
+	// Update root_gid before marking older versions in the same group as replaced
+	if err := ti.updateRootGid(ctx, gid, rootGid); err != nil {
+		return newCount, fmt.Errorf("update root_gid: %w", err)
+	}
+
+	// Mark older galleries in the same version group as replaced
 	if rootGid != 0 {
 		if err := ti.markReplacedGalleries(ctx, rootGid); err != nil {
 			return newCount, fmt.Errorf("mark replaced galleries for root %d: %w", rootGid, err)
 		}
-	}
-
-	// Update root_gid
-	if err := ti.updateRootGid(ctx, gid, rootGid); err != nil {
-		return newCount, fmt.Errorf("update root_gid: %w", err)
 	}
 
 	if rootGid != gid {
@@ -370,10 +370,20 @@ func (ti *TorrentImporter) saveTorrents(ctx context.Context, torrents []database
 	return nil
 }
 
-// markReplacedGalleries marks galleries with the same root_gid as replaced
+// markReplacedGalleries marks older galleries in the same version group as replaced
 func (ti *TorrentImporter) markReplacedGalleries(ctx context.Context, rootGid int) error {
 	pool := database.GetPool()
-	query := `UPDATE gallery SET replaced = true WHERE root_gid = $1`
+	query := `
+		UPDATE gallery
+		SET replaced = true
+		WHERE COALESCE(root_gid, gid) = $1
+		  AND gid < (
+			SELECT MAX(gid)
+			FROM gallery
+			WHERE COALESCE(root_gid, gid) = $1
+		  )
+		  AND replaced = false
+	`
 
 	ti.logger.Debug("executing query",
 		zap.String("sql", utils.FormatSQL(query, rootGid)),

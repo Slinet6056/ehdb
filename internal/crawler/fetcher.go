@@ -2,15 +2,11 @@ package crawler
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"regexp"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/slinet/ehdb/internal/config"
-	"github.com/slinet/ehdb/internal/database"
 	"go.uber.org/zap"
 )
 
@@ -39,7 +35,7 @@ func (f *Fetcher) fetch(ctx context.Context, gidTokens []string) error {
 	f.logger.Info("starting fetch", zap.Int("count", len(gidTokens)))
 
 	// Parse gid/token pairs
-	var fetchList [][2]interface{}
+	var fetchList []GalleryListItem
 	pattern := regexp.MustCompile(`(\d+)[/,_\s]([0-9a-f]{10})`)
 
 	for _, item := range gidTokens {
@@ -49,9 +45,7 @@ func (f *Fetcher) fetch(ctx context.Context, gidTokens []string) error {
 
 		matches := pattern.FindStringSubmatch(item)
 		if len(matches) >= 3 {
-			gid, _ := strconv.Atoi(matches[1])
-			token := matches[2]
-			fetchList = append(fetchList, [2]interface{}{gid, token})
+			fetchList = append(fetchList, GalleryListItem{Gid: matches[1], Token: matches[2]})
 		} else {
 			f.logger.Warn("invalid gid/token format", zap.String("item", item))
 		}
@@ -63,47 +57,6 @@ func (f *Fetcher) fetch(ctx context.Context, gidTokens []string) error {
 
 	f.logger.Debug("parsed gid/token pairs", zap.Int("count", len(fetchList)))
 
-	// Fetch metadata in batches
-	var allMetadata []database.GalleryMetadata
-	for i := 0; i < len(fetchList); i += 25 {
-		end := i + 25
-		if end > len(fetchList) {
-			end = len(fetchList)
-		}
-
-		batch := fetchList[i:end]
-
-		f.logger.Debug("fetching metadata batch", zap.Int("from", i), zap.Int("to", end))
-
-		metadata, err := Retry(RetryConfig{
-			MaxRetries:          f.crawler.retryTimes,
-			Logger:              f.logger,
-			TransientRetryTimes: f.crawler.cfg.TransientRetryTimes,
-			WaitForIPUnban:      f.crawler.cfg.WaitForIPUnban,
-		}, func() ([]database.GalleryMetadata, error) {
-			return f.crawler.GetMetadatas(batch)
-		})
-
-		if err != nil {
-			if errors.Is(err, ErrAuthRequired) {
-				return fmt.Errorf("auth failed while fetching metadata batch %d-%d: %w", i, end, err)
-			}
-			return fmt.Errorf("fetch metadata batch %d-%d: %w", i, end, err)
-		}
-
-		allMetadata = append(allMetadata, metadata...)
-
-		// Rate limiting for API calls
-		time.Sleep(time.Duration(f.crawler.cfg.APIDelaySeconds) * time.Second)
-	}
-
-	f.logger.Debug("fetched all metadata", zap.Int("count", len(allMetadata)))
-
-	// Import data with force flag
-	importer := NewImporter(f.logger)
-	if err := importer.Import(ctx, allMetadata, true); err != nil {
-		return fmt.Errorf("import data: %w", err)
-	}
-
-	return nil
+	_, err := f.crawler.importGalleries(ctx, fetchList, importOptions{force: true})
+	return err
 }

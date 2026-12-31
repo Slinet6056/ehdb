@@ -167,18 +167,7 @@ func (c *GalleryCrawler) sync(ctx context.Context, state *syncState) error {
 	c.logger.Info("found new galleries", zap.Int("count", len(allItems)))
 	c.logGidRange("total", allItems)
 
-	allMetadata, err := c.fetchMetadataForItems(allItems)
-	if err != nil {
-		return err
-	}
-
-	// Import data
-	importer := NewImporter(c.logger)
-	if err := importer.Import(ctx, allMetadata, c.cfg.Offset != 0); err != nil {
-		return fmt.Errorf("import data: %w", err)
-	}
-
-	if err := checkIncrementalMetadata(allMetadata); err != nil {
+	if _, err := c.importGalleries(ctx, allItems, importOptions{force: c.cfg.Offset != 0, incremental: true}); err != nil {
 		return err
 	}
 
@@ -223,41 +212,19 @@ func (c *GalleryCrawler) backfill(ctx context.Context) error {
 	c.logger.Info("discovered galleries for backfill", zap.Int("count", len(allItems)))
 	c.logGidRange("backfill_discovered", allItems)
 
-	missingItems, err := c.filterMissingItems(ctx, allItems)
+	// A listed gallery may already exist while an intermediate version is
+	// missing. Discover the chain before filtering existing rows.
+	counts, err := c.importGalleries(ctx, allItems, importOptions{missingOnly: true})
 	if err != nil {
-		return fmt.Errorf("filter missing galleries: %w", err)
-	}
-
-	c.logger.Info("identified missing galleries for backfill",
-		zap.Int("missing", len(missingItems)),
-		zap.Int("existing", len(allItems)-len(missingItems)),
-	)
-
-	if len(missingItems) == 0 {
-		c.logger.Info("no missing galleries found during backfill")
-		if collectErr != nil {
-			return c.buildPartialBackfillError(window, allItems, 0, 0, collectErr)
-		}
-
-		return nil
-	}
-
-	c.logGidRange("backfill_missing", missingItems)
-
-	allMetadata, err := c.fetchMetadataForItems(missingItems)
-	if err != nil {
-		return err
-	}
-
-	importedCount := countImportableMetadata(allMetadata)
-
-	importer := NewImporter(c.logger)
-	if err := importer.Import(ctx, allMetadata, false); err != nil {
 		return fmt.Errorf("import backfill data: %w", err)
 	}
-
+	c.logger.Info("backfill import summary",
+		zap.Int("discovered", len(allItems)),
+		zap.Int("missing", counts.missing),
+		zap.Int("inserted", counts.inserted),
+	)
 	if collectErr != nil {
-		return c.buildPartialBackfillError(window, allItems, len(missingItems), importedCount, collectErr)
+		return c.buildPartialBackfillError(window, allItems, counts.missing, counts.inserted, collectErr)
 	}
 
 	return nil
@@ -386,19 +353,6 @@ func (c *GalleryCrawler) collectGalleryItemsInWindow(window backfillWindow) ([]G
 	return dedupeGalleryItems(allItems), nil
 }
 
-func countImportableMetadata(metadataList []database.GalleryMetadata) int {
-	count := 0
-	for _, metadata := range metadataList {
-		if metadata.Error != "" {
-			continue
-		}
-
-		count++
-	}
-
-	return count
-}
-
 func (c *GalleryCrawler) buildPartialBackfillError(window backfillWindow, allItems []GalleryListItem, missingCount, importedCount int, cause error) error {
 	resumeStart, resumeEnd, resumeOK := buildBackfillResumeWindow(window, allItems, c.parsePostedTime)
 	if resumeOK {
@@ -475,119 +429,6 @@ func dedupeGalleryItems(items []GalleryListItem) []GalleryListItem {
 	}
 
 	return result
-}
-
-func (c *GalleryCrawler) fetchMetadataForItems(items []GalleryListItem) ([]database.GalleryMetadata, error) {
-	var allMetadata []database.GalleryMetadata
-	for i := 0; i < len(items); i += 25 {
-		end := i + 25
-		if end > len(items) {
-			end = len(items)
-		}
-
-		batch := items[i:end]
-		var gidlist [][2]interface{}
-		for _, item := range batch {
-			gid, _ := strconv.Atoi(item.Gid)
-			gidlist = append(gidlist, [2]interface{}{gid, item.Token})
-		}
-
-		c.logger.Debug("fetching metadata batch", zap.Int("from", i), zap.Int("to", end))
-
-		metadata, err := Retry(RetryConfig{
-			MaxRetries:          c.retryTimes,
-			Logger:              c.logger,
-			TransientRetryTimes: c.cfg.TransientRetryTimes,
-			WaitForIPUnban:      c.cfg.WaitForIPUnban,
-		}, func() ([]database.GalleryMetadata, error) {
-			return c.GetMetadatas(gidlist)
-		})
-
-		if err != nil {
-			if errors.Is(err, ErrAuthRequired) {
-				return nil, fmt.Errorf("auth failed while fetching metadata batch %d-%d: %w", i, end, err)
-			}
-			return nil, fmt.Errorf("fetch metadata batch %d-%d: %w", i, end, err)
-		}
-
-		allMetadata = append(allMetadata, metadata...)
-		time.Sleep(time.Duration(c.cfg.APIDelaySeconds) * time.Second)
-	}
-
-	c.logger.Debug("fetched all metadata", zap.Int("count", len(allMetadata)))
-	return allMetadata, nil
-}
-
-func (c *GalleryCrawler) filterMissingItems(ctx context.Context, items []GalleryListItem) ([]GalleryListItem, error) {
-	existingGIDs, err := c.getExistingGalleryIDs(ctx, items)
-	if err != nil {
-		return nil, err
-	}
-
-	missing := make([]GalleryListItem, 0, len(items))
-	for _, item := range items {
-		gid, err := strconv.Atoi(item.Gid)
-		if err != nil {
-			c.logger.Warn("failed to parse gid while filtering missing galleries", zap.String("gid", item.Gid), zap.Error(err))
-			continue
-		}
-		if _, ok := existingGIDs[gid]; ok {
-			continue
-		}
-		missing = append(missing, item)
-	}
-
-	return missing, nil
-}
-
-func (c *GalleryCrawler) getExistingGalleryIDs(ctx context.Context, items []GalleryListItem) (map[int]struct{}, error) {
-	pool := database.GetPool()
-	existing := make(map[int]struct{})
-
-	const batchSize = 1000
-	for start := 0; start < len(items); start += batchSize {
-		end := start + batchSize
-		if end > len(items) {
-			end = len(items)
-		}
-
-		gids := make([]int, 0, end-start)
-		for _, item := range items[start:end] {
-			gid, err := strconv.Atoi(item.Gid)
-			if err != nil {
-				c.logger.Warn("failed to parse gid while building lookup batch", zap.String("gid", item.Gid), zap.Error(err))
-				continue
-			}
-			gids = append(gids, gid)
-		}
-
-		if len(gids) == 0 {
-			continue
-		}
-
-		rows, err := pool.Query(ctx, `SELECT gid FROM gallery WHERE gid = ANY($1)`, gids)
-		if err != nil {
-			return nil, err
-		}
-
-		for rows.Next() {
-			var gid int
-			if err := rows.Scan(&gid); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			existing[gid] = struct{}{}
-		}
-
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-
-		rows.Close()
-	}
-
-	return existing, nil
 }
 
 // fetchPages fetches all pages until reaching lastPosted

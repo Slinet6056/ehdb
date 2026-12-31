@@ -8,14 +8,22 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"go.uber.org/zap"
+
 	"github.com/slinet/ehdb/internal/database"
 	"github.com/slinet/ehdb/pkg/utils"
-	"go.uber.org/zap"
 )
 
 // Importer imports gallery data to database
 type Importer struct {
 	logger *zap.Logger
+}
+
+type existingGallery struct {
+	posted    int64
+	rootGid   *int
+	replaced  bool
+	byTorrent bool
 }
 
 // NewImporter creates a new importer
@@ -24,27 +32,56 @@ func NewImporter(logger *zap.Logger) *Importer {
 }
 
 // Maintenance jobs can encounter deleted galleries. Incremental jobs must
-// keep their cursors if an item on the current list could not be imported.
-func checkIncrementalMetadata(items []database.GalleryMetadata) error {
+// keep their cursors if a seed item on the current list could not be imported,
+// while a deleted historical linked version must not freeze incremental sync.
+func checkIncrementalMetadata(items []database.GalleryMetadata, seeds map[int]bool) error {
 	for _, item := range items {
-		if item.Error != "" {
-			return fmt.Errorf("gallery %d metadata: %s", item.Gid, item.Error)
+		if item.Error == "" {
+			continue
 		}
+		if seeds != nil && !seeds[item.Gid] {
+			continue
+		}
+		return fmt.Errorf("gallery %d metadata: %s", item.Gid, item.Error)
 	}
 	return nil
 }
 
+func versionFields(metadata database.GalleryMetadata) (*int, bool) {
+	var rootGid *int
+	if metadata.FirstGid > 0 {
+		v := int(metadata.FirstGid)
+		rootGid = &v
+	} else if metadata.ParentGid > 0 {
+		v := int(metadata.ParentGid)
+		rootGid = &v
+	}
+	replaced := metadata.CurrentGid > 0 && int(metadata.CurrentGid) != metadata.Gid
+	return rootGid, replaced
+}
+
+func needsVersionStateUpdate(existing existingGallery, rootGid *int, replaced bool) bool {
+	if existing.replaced != replaced {
+		return true
+	}
+	if rootGid != nil && (existing.rootGid == nil || *existing.rootGid != *rootGid) {
+		return true
+	}
+	return false
+}
+
 // Import imports gallery metadata to database
-func (imp *Importer) Import(ctx context.Context, metadataList []database.GalleryMetadata, force bool) error {
+func (imp *Importer) Import(ctx context.Context, metadataList []database.GalleryMetadata, opts importOptions) (importCounts, error) {
 	imp.logger.Info("starting data import", zap.Int("count", len(metadataList)))
 
+	var counts importCounts
 	imported := 0
 	failed := 0
 
-	// Load existing galleries
-	existingGalleries, err := imp.loadGalleries(ctx)
+	// Load only existing galleries referenced by this batch
+	existingGalleries, err := imp.loadGalleries(ctx, metadataList)
 	if err != nil {
-		return fmt.Errorf("load galleries: %w", err)
+		return counts, fmt.Errorf("load galleries: %w", err)
 	}
 
 	for idx, metadata := range metadataList {
@@ -72,33 +109,74 @@ func (imp *Importer) Import(ctx context.Context, metadataList []database.Gallery
 		filecount, _ := strconv.Atoi(metadata.Filecount)
 		rating, _ := strconv.ParseFloat(metadata.Rating, 64)
 		torrentcount, _ := strconv.Atoi(metadata.Torrentcount)
+		rootGid, replaced := versionFields(metadata)
 
 		// Check if gallery exists
-		existingPosted, exists := existingGalleries[metadata.Gid]
+		existing, exists := existingGalleries[metadata.Gid]
 
 		if !exists {
+			counts.missing++
+
 			// Insert new gallery
 			imp.logger.Debug("inserting new gallery", zap.Int("gid", metadata.Gid))
 
-			err := imp.insertGallery(ctx, metadata, posted, filecount, rating, torrentcount, normalizedTags)
+			err := imp.insertGallery(ctx, metadata, posted, filecount, rating, torrentcount, normalizedTags, rootGid, replaced, opts.byTorrent)
 			if err != nil {
 				imp.logger.Error("failed to insert gallery", zap.Int("gid", metadata.Gid), zap.Error(err))
 				failed++
 				continue
 			}
 
+			existingGalleries[metadata.Gid] = existingGallery{
+				posted:    postedInt,
+				rootGid:   rootGid,
+				replaced:  replaced,
+				byTorrent: opts.byTorrent,
+			}
+			counts.inserted++
 			imported++
-		} else if force || postedInt > existingPosted {
+		} else if !opts.missingOnly && (opts.force || postedInt > existing.posted || (!opts.byTorrent && existing.byTorrent)) {
 			// Update existing gallery
 			imp.logger.Debug("updating existing gallery", zap.Int("gid", metadata.Gid))
 
-			err := imp.updateGallery(ctx, metadata, posted, filecount, rating, torrentcount, normalizedTags)
+			err := imp.updateGallery(ctx, metadata, posted, filecount, rating, torrentcount, normalizedTags, rootGid, replaced, opts.byTorrent)
 			if err != nil {
 				imp.logger.Error("failed to update gallery", zap.Int("gid", metadata.Gid), zap.Error(err))
 				failed++
 				continue
 			}
 
+			effectiveRoot := existing.rootGid
+			if rootGid != nil {
+				effectiveRoot = rootGid
+			}
+			effectiveByTorrent := false
+			if opts.byTorrent {
+				effectiveByTorrent = existing.byTorrent
+			}
+			existingGalleries[metadata.Gid] = existingGallery{
+				posted:    postedInt,
+				rootGid:   effectiveRoot,
+				replaced:  replaced,
+				byTorrent: effectiveByTorrent,
+			}
+			imported++
+		} else if needsVersionStateUpdate(existing, rootGid, replaced) {
+			imp.logger.Debug("updating gallery version state", zap.Int("gid", metadata.Gid))
+
+			if err := imp.updateGalleryVersionState(ctx, metadata.Gid, rootGid, replaced); err != nil {
+				imp.logger.Error("failed to update gallery version state", zap.Int("gid", metadata.Gid), zap.Error(err))
+				failed++
+				continue
+			}
+
+			effectiveRoot := existing.rootGid
+			if rootGid != nil {
+				effectiveRoot = rootGid
+			}
+			existing.rootGid = effectiveRoot
+			existing.replaced = replaced
+			existingGalleries[metadata.Gid] = existing
 			imported++
 		}
 
@@ -113,45 +191,81 @@ func (imp *Importer) Import(ctx context.Context, metadataList []database.Gallery
 	if imported > 0 {
 		imp.logger.Debug("refreshing statistics views")
 		if err := imp.refreshStats(ctx); err != nil {
-			return err
+			return counts, err
 		}
 	}
 
 	if failed > 0 {
-		return fmt.Errorf("failed to import %d galleries", failed)
+		return counts, fmt.Errorf("failed to import %d galleries", failed)
 	}
-	return nil
+	return counts, nil
 }
 
-// loadGalleries loads existing galleries from database
-func (imp *Importer) loadGalleries(ctx context.Context) (map[int]int64, error) {
-	pool := database.GetPool()
-
-	query := `SELECT gid, EXTRACT(EPOCH FROM posted)::bigint FROM gallery`
-	imp.logger.Debug("executing query",
-		zap.String("sql", utils.FormatSQL(query)),
-	)
-	rows, err := pool.Query(ctx, query)
-	if err != nil {
-		return nil, err
+// loadGalleries loads existing galleries for the requested metadata batch
+func (imp *Importer) loadGalleries(ctx context.Context, metadataList []database.GalleryMetadata) (map[int]existingGallery, error) {
+	galleries := make(map[int]existingGallery, len(metadataList))
+	if len(metadataList) == 0 {
+		return galleries, nil
 	}
-	defer rows.Close()
 
-	galleries := make(map[int]int64)
-	for rows.Next() {
-		var gid int
-		var posted int64
-		if err := rows.Scan(&gid, &posted); err != nil {
+	gids := make([]int, 0, len(metadataList))
+	seen := make(map[int]struct{}, len(metadataList))
+	for _, m := range metadataList {
+		if m.Error != "" || m.Gid <= 0 {
+			continue
+		}
+		if _, ok := seen[m.Gid]; ok {
+			continue
+		}
+		seen[m.Gid] = struct{}{}
+		gids = append(gids, m.Gid)
+	}
+	if len(gids) == 0 {
+		return galleries, nil
+	}
+
+	pool := database.GetPool()
+	const batchSize = 1000
+	query := `
+		SELECT gid, EXTRACT(EPOCH FROM posted)::bigint, root_gid, replaced, bytorrent
+		FROM gallery
+		WHERE gid = ANY($1)
+	`
+
+	for start := 0; start < len(gids); start += batchSize {
+		end := min(start+batchSize, len(gids))
+		batch := gids[start:end]
+
+		imp.logger.Debug("executing query",
+			zap.String("sql", utils.FormatSQL(query)),
+			zap.Int("count", len(batch)),
+		)
+		rows, err := pool.Query(ctx, query, batch)
+		if err != nil {
 			return nil, err
 		}
-		galleries[gid] = posted
+
+		for rows.Next() {
+			var gid int
+			var existing existingGallery
+			if err := rows.Scan(&gid, &existing.posted, &existing.rootGid, &existing.replaced, &existing.byTorrent); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			galleries[gid] = existing
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
 	}
 
-	return galleries, rows.Err()
+	return galleries, nil
 }
 
 // insertGallery inserts a new gallery
-func (imp *Importer) insertGallery(ctx context.Context, metadata database.GalleryMetadata, posted time.Time, filecount int, rating float64, torrentcount int, tags []string) error {
+func (imp *Importer) insertGallery(ctx context.Context, metadata database.GalleryMetadata, posted time.Time, filecount int, rating float64, torrentcount int, tags []string, rootGid *int, replaced bool, byTorrent bool) error {
 	pool := database.GetPool()
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -172,9 +286,10 @@ func (imp *Importer) insertGallery(ctx context.Context, metadata database.Galler
 	query := `
 		INSERT INTO gallery (
 			gid, token, archiver_key, title, title_jpn, category, thumb, uploader,
-			posted, filecount, filesize, expunged, rating, torrentcount, tags
+			posted, filecount, filesize, expunged, replaced, rating, torrentcount,
+			root_gid, bytorrent, tags
 		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
+			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
 		)
 	`
 
@@ -192,8 +307,11 @@ func (imp *Importer) insertGallery(ctx context.Context, metadata database.Galler
 			filecount,
 			metadata.Filesize,
 			metadata.Expunged,
+			replaced,
 			rating,
 			torrentcount,
+			rootGid,
+			byTorrent,
 			tagsJSON,
 		)),
 	)
@@ -211,8 +329,11 @@ func (imp *Importer) insertGallery(ctx context.Context, metadata database.Galler
 		filecount,
 		metadata.Filesize,
 		metadata.Expunged,
+		replaced,
 		rating,
 		torrentcount,
+		rootGid,
+		byTorrent,
 		tagsJSON,
 	)
 	if err != nil {
@@ -227,7 +348,7 @@ func (imp *Importer) insertGallery(ctx context.Context, metadata database.Galler
 }
 
 // updateGallery updates an existing gallery
-func (imp *Importer) updateGallery(ctx context.Context, metadata database.GalleryMetadata, posted time.Time, filecount int, rating float64, torrentcount int, tags []string) error {
+func (imp *Importer) updateGallery(ctx context.Context, metadata database.GalleryMetadata, posted time.Time, filecount int, rating float64, torrentcount int, tags []string, rootGid *int, replaced bool, byTorrent bool) error {
 	pool := database.GetPool()
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -258,10 +379,12 @@ func (imp *Importer) updateGallery(ctx context.Context, metadata database.Galler
 			filecount = $10,
 			filesize = $11,
 			expunged = $12,
-			rating = $13,
-			torrentcount = $14,
-			bytorrent = false,
-			tags = $15
+			replaced = $13,
+			rating = $14,
+			torrentcount = $15,
+			root_gid = COALESCE($16::integer, root_gid),
+			bytorrent = CASE WHEN $17::boolean THEN bytorrent ELSE false END,
+			tags = $18
 		WHERE gid = $1
 	`
 
@@ -279,8 +402,11 @@ func (imp *Importer) updateGallery(ctx context.Context, metadata database.Galler
 			filecount,
 			metadata.Filesize,
 			metadata.Expunged,
+			replaced,
 			rating,
 			torrentcount,
+			rootGid,
+			byTorrent,
 			tagsJSON,
 		)),
 	)
@@ -298,8 +424,11 @@ func (imp *Importer) updateGallery(ctx context.Context, metadata database.Galler
 		filecount,
 		metadata.Filesize,
 		metadata.Expunged,
+		replaced,
 		rating,
 		torrentcount,
+		rootGid,
+		byTorrent,
 		tagsJSON,
 	)
 	if err != nil {
@@ -311,6 +440,23 @@ func (imp *Importer) updateGallery(ctx context.Context, metadata database.Galler
 	}
 
 	return nil
+}
+
+func (imp *Importer) updateGalleryVersionState(ctx context.Context, gid int, rootGid *int, replaced bool) error {
+	pool := database.GetPool()
+	query := `
+		UPDATE gallery
+		SET root_gid = COALESCE($2::integer, root_gid),
+		    replaced = $3
+		WHERE gid = $1
+	`
+
+	imp.logger.Debug("executing version state update query",
+		zap.String("sql", utils.FormatSQL(query, gid, rootGid, replaced)),
+	)
+
+	_, err := pool.Exec(ctx, query, gid, rootGid, replaced)
+	return err
 }
 
 func (imp *Importer) upsertTags(ctx context.Context, tx pgx.Tx, tags []string) error {

@@ -2,8 +2,36 @@ package database
 
 import (
 	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 )
+
+// APIGid unmarshals optional gallery IDs that E-Hentai API may return as
+// strings, numbers, empty strings, or null.
+type APIGid int
+
+func (g *APIGid) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" || s == `""` {
+		*g = 0
+		return nil
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+		if s == "" {
+			*g = 0
+			return nil
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return fmt.Errorf("invalid gallery id %s: %w", string(data), err)
+	}
+	*g = APIGid(n)
+	return nil
+}
 
 // UnixTime wraps time.Time to marshal as Unix timestamp
 type UnixTime struct {
@@ -74,6 +102,12 @@ type GalleryMetadata struct {
 	Rating       string   `json:"rating"`
 	Torrentcount string   `json:"torrentcount"`
 	Tags         []string `json:"tags"`
+	ParentGid    APIGid   `json:"parent_gid,omitempty"`
+	ParentKey    string   `json:"parent_key,omitempty"`
+	CurrentGid   APIGid   `json:"current_gid,omitempty"`
+	CurrentKey   string   `json:"current_key,omitempty"`
+	FirstGid     APIGid   `json:"first_gid,omitempty"`
+	FirstKey     string   `json:"first_key,omitempty"`
 	Error        string   `json:"error,omitempty"`
 }
 

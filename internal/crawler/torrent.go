@@ -205,11 +205,6 @@ func (c *TorrentCrawler) processTorrentItems(ctx context.Context, items []Torren
 		if err := c.importMissingGalleries(ctx, items, missingGids); err != nil {
 			return fmt.Errorf("import missing galleries: %w", err)
 		}
-
-		// Mark as bytorrent
-		if err := c.markGalleriesByTorrent(ctx, missingGids); err != nil {
-			return err
-		}
 	}
 
 	// Process all torrents
@@ -485,77 +480,52 @@ func sanitizeTorrentText(value []byte) string {
 
 // importMissingGalleries imports galleries that don't exist in database
 func (c *TorrentCrawler) importMissingGalleries(ctx context.Context, items []TorrentListItem, missingGids []int) error {
-	// Build gidlist for missing galleries
-	var gidlist [][2]interface{}
-	gidTokenMap := make(map[int]string)
+	missingSet := make(map[int]struct{}, len(missingGids))
+	for _, gid := range missingGids {
+		missingSet[gid] = struct{}{}
+	}
 
+	seen := make(map[int]struct{}, len(missingGids))
+	missingItems := make([]GalleryListItem, 0, len(missingGids))
 	for _, item := range items {
-		for _, gid := range missingGids {
-			if item.Gid == gid {
-				if _, exists := gidTokenMap[gid]; !exists {
-					gidTokenMap[gid] = item.Token
-					gidlist = append(gidlist, [2]interface{}{gid, item.Token})
-				}
-				break
-			}
+		if _, ok := missingSet[item.Gid]; !ok {
+			continue
 		}
-	}
-
-	// Fetch metadata in batches
-	var allMetadata []database.GalleryMetadata
-	for i := 0; i < len(gidlist); i += 25 {
-		end := i + 25
-		if end > len(gidlist) {
-			end = len(gidlist)
+		if _, exists := seen[item.Gid]; exists {
+			continue
 		}
-
-		batch := gidlist[i:end]
-		c.logger.Debug("fetching metadata batch", zap.Int("from", i), zap.Int("to", end))
-
-		metadata, err := Retry(RetryConfig{
-			MaxRetries:          c.retryTimes,
-			Logger:              c.logger,
-			TransientRetryTimes: c.cfg.TransientRetryTimes,
-			WaitForIPUnban:      c.cfg.WaitForIPUnban,
-		}, func() ([]database.GalleryMetadata, error) {
-			return c.GetMetadatas(batch)
+		seen[item.Gid] = struct{}{}
+		missingItems = append(missingItems, GalleryListItem{
+			Gid:   strconv.Itoa(item.Gid),
+			Token: item.Token,
 		})
-
-		if err != nil {
-			if errors.Is(err, ErrAuthRequired) {
-				return fmt.Errorf("auth failed while fetching metadata batch %d-%d: %w", i, end, err)
-			}
-			if isTemporaryBanError(err) {
-				return fmt.Errorf("temporary ban detected while fetching metadata batch %d-%d: %w", i, end, err)
-			}
-			return fmt.Errorf("fetch metadata batch %d-%d: %w", i, end, err)
-		}
-
-		allMetadata = append(allMetadata, metadata...)
-
-		// Rate limiting for API calls
-		time.Sleep(time.Duration(c.cfg.APIDelaySeconds) * time.Second)
 	}
 
-	// Import galleries
-	if len(allMetadata) > 0 {
-		c.logger.Debug("importing metadata", zap.Int("count", len(allMetadata)))
-		importer := NewImporter(c.logger)
-		if err := importer.Import(ctx, allMetadata, false); err != nil {
-			return fmt.Errorf("import metadata: %w", err)
-		}
+	if len(missingItems) == 0 {
+		return nil
 	}
 
-	return checkIncrementalMetadata(allMetadata)
+	gc := &GalleryCrawler{
+		client:     c.client,
+		cfg:        c.cfg,
+		logger:     c.logger,
+		retryTimes: c.retryTimes,
+	}
+	_, err := gc.importGalleries(ctx, missingItems, importOptions{
+		incremental: true,
+		byTorrent:   true,
+	})
+	return err
 }
 
 // GetMetadatas fetches metadata from E-Hentai API
 func (c *TorrentCrawler) GetMetadatas(gidlist [][2]interface{}) ([]database.GalleryMetadata, error) {
 	// Reuse GalleryCrawler's GetMetadatas logic
 	gc := &GalleryCrawler{
-		client: c.client,
-		cfg:    c.cfg,
-		logger: c.logger,
+		client:     c.client,
+		cfg:        c.cfg,
+		logger:     c.logger,
+		retryTimes: c.retryTimes,
 	}
 	return gc.GetMetadatas(gidlist)
 }
@@ -681,27 +651,6 @@ func (c *TorrentCrawler) updateRootGid(ctx context.Context, gid int, rootGid int
 	_, err := pool.Exec(ctx, query, rootGid, gid)
 	if err != nil {
 		return fmt.Errorf("update root_gid: %w", err)
-	}
-
-	return nil
-}
-
-func (c *TorrentCrawler) markGalleriesByTorrent(ctx context.Context, gids []int) error {
-	if len(gids) == 0 {
-		return nil
-	}
-
-	pool := database.GetPool()
-	query := `UPDATE gallery SET bytorrent = true WHERE gid = ANY($1)`
-
-	c.logger.Debug("executing query",
-		zap.String("sql", utils.FormatSQL(query)),
-		zap.Int("count", len(gids)),
-	)
-
-	_, err := pool.Exec(ctx, query, gids)
-	if err != nil {
-		return fmt.Errorf("mark galleries bytorrent: %w", err)
 	}
 
 	return nil
