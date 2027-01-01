@@ -2,8 +2,10 @@ package crawler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/slinet/ehdb/internal/database"
@@ -69,11 +71,33 @@ func (s *syncState) start(ctx context.Context) error {
 		RETURNING COALESCE(cursor, 0), started_at`, s.host, s.task).Scan(&s.cursor, &s.startedAt)
 }
 
+// The runner can finish this exact attempt if it has to terminate the CLI.
+func (s *syncState) writeAttempt() error {
+	path := os.Getenv("EHDB_SYNC_ATTEMPT_FILE")
+	if path == "" {
+		return nil
+	}
+	data, err := json.Marshal(struct {
+		Host      string    `json:"host"`
+		Task      string    `json:"task"`
+		StartedAt time.Time `json:"started_at"`
+	}{s.host, s.task, s.startedAt})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0600)
+}
+
 func (s *syncState) run(ctx context.Context, work func() error) error {
 	if err := s.start(ctx); err != nil {
 		return fmt.Errorf("start %s: %w", s.task, err)
 	}
-	err := work()
+	err := s.writeAttempt()
+	if err != nil {
+		err = fmt.Errorf("record %s attempt: %w", s.task, err)
+	} else {
+		err = work()
+	}
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -91,7 +115,7 @@ func (s *syncState) run(ctx context.Context, work func() error) error {
 			last_success_at = CASE WHEN $4 = 'success' THEN now() ELSE last_success_at END,
 			cursor = CASE WHEN $4 = 'success' AND cursor IS NOT NULL
 				THEN GREATEST(cursor, $5) ELSE cursor END
-		WHERE host = $1 AND task = $2 AND started_at = $3`,
+		WHERE host = $1 AND task = $2 AND started_at = $3 AND status = 'running'`,
 		s.host, s.task, s.startedAt, status, s.cursor)
 	if saveErr != nil {
 		return errors.Join(err, fmt.Errorf("finish %s: %w", s.task, saveErr))

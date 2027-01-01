@@ -31,18 +31,12 @@ func NewImporter(logger *zap.Logger) *Importer {
 	return &Importer{logger: logger}
 }
 
-// Maintenance jobs can encounter deleted galleries. Incremental jobs must
-// keep their cursors if a seed item on the current list could not be imported,
-// while a deleted historical linked version must not freeze incremental sync.
-func checkIncrementalMetadata(items []database.GalleryMetadata, seeds map[int]bool) error {
+// Incremental jobs must keep their cursors if any listed item failed.
+func checkIncrementalMetadata(items []database.GalleryMetadata) error {
 	for _, item := range items {
-		if item.Error == "" {
-			continue
+		if item.Error != "" {
+			return fmt.Errorf("gallery %d metadata: %s", item.Gid, item.Error)
 		}
-		if seeds != nil && !seeds[item.Gid] {
-			continue
-		}
-		return fmt.Errorf("gallery %d metadata: %s", item.Gid, item.Error)
 	}
 	return nil
 }
@@ -182,6 +176,13 @@ func (imp *Importer) Import(ctx context.Context, metadataList []database.Gallery
 
 		if (idx+1)%1000 == 0 {
 			imp.logger.Info("import progress", zap.Int("processed", idx+1), zap.Int("imported", imported))
+		}
+	}
+
+	// Mark known predecessors locally, even if intermediate versions were never crawled.
+	if failed == 0 {
+		if err := markPredecessors(ctx, metadataList); err != nil {
+			return counts, fmt.Errorf("mark previous versions: %w", err)
 		}
 	}
 
@@ -540,4 +541,28 @@ func prepareTagsForUpsert(tags []string) []string {
 	sort.Strings(preparedTags)
 
 	return preparedTags
+}
+
+// A gallery can be an unlinked direct parent or already grouped under the first GID.
+func markPredecessors(ctx context.Context, items []database.GalleryMetadata) error {
+	var roots, parents, gids []int
+	for _, item := range items {
+		root, _ := versionFields(item)
+		if item.Error != "" || root == nil {
+			continue
+		}
+		roots = append(roots, *root)
+		parents = append(parents, int(item.ParentGid))
+		gids = append(gids, item.Gid)
+	}
+	if len(gids) == 0 {
+		return nil
+	}
+	_, err := database.GetPool().Exec(ctx, `
+		UPDATE gallery g SET replaced = true
+		FROM unnest($1::int[], $2::int[], $3::int[]) AS v(root, parent, gid)
+		WHERE NOT g.replaced AND g.gid < v.gid
+		  AND (COALESCE(g.root_gid, g.gid) = v.root OR g.gid = v.parent)
+	`, roots, parents, gids)
+	return err
 }

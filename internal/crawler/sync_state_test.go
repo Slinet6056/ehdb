@@ -2,6 +2,7 @@ package crawler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"strconv"
@@ -67,6 +68,8 @@ func TestSyncState(t *testing.T) {
 		}
 		return success
 	}
+	attemptFile := t.TempDir() + "/attempt.json"
+	t.Setenv("EHDB_SYNC_ATTEMPT_FILE", attemptFile)
 	manual := syncState{host: host, task: "fetch"}
 	if err := manual.run(ctx, func() error {
 		_, err := db.Exec(ctx, "INSERT INTO gallery VALUES (now(), false); INSERT INTO torrent VALUES (9000)")
@@ -124,6 +127,22 @@ func TestSyncState(t *testing.T) {
 		})
 	}); err != nil {
 		t.Fatal(err)
+	}
+	// The cleanup step must identify the most recently started attempt exactly.
+	data, err := os.ReadFile(attemptFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempt struct {
+		Host      string
+		Task      string
+		StartedAt time.Time `json:"started_at"`
+	}
+	if err := json.Unmarshal(data, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	if attempt.Host != host || attempt.Task != taskGallery || !attempt.StartedAt.Equal(other.startedAt) {
+		t.Fatalf("unexpected cleanup identity: %s", data)
 	}
 	check(taskGallery, "success", 2100)
 	check(taskTorrent, "failed", 1000)

@@ -212,8 +212,6 @@ func (c *GalleryCrawler) backfill(ctx context.Context) error {
 	c.logger.Info("discovered galleries for backfill", zap.Int("count", len(allItems)))
 	c.logGidRange("backfill_discovered", allItems)
 
-	// A listed gallery may already exist while an intermediate version is
-	// missing. Discover the chain before filtering existing rows.
 	counts, err := c.importGalleries(ctx, allItems, importOptions{missingOnly: true})
 	if err != nil {
 		return fmt.Errorf("import backfill data: %w", err)

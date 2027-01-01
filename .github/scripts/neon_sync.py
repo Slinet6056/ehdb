@@ -7,6 +7,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+from urllib.request import Request, urlopen
 
 
 def database(url):
@@ -28,6 +29,21 @@ def query(sql, *, reference=False, **params):
     return subprocess.check_output(cmd, input=sql, text=True).strip()
 
 
+def finish_interrupted():
+    path = Path(os.environ["EHDB_SYNC_ATTEMPT_FILE"])
+    if not path.exists():
+        return
+    attempt = json.loads(path.read_text())
+    updated = query("""
+        UPDATE public.sync_state SET status = 'failed', finished_at = clock_timestamp()
+        WHERE host = :'host' AND task = :'task' AND started_at = :'started_at'::timestamptz
+          AND status = 'running' AND finished_at IS NULL
+        RETURNING task;
+    """, **attempt)
+    if updated:
+        print(f"Marked interrupted {updated} attempt as failed.")
+
+
 def crawl(db, task, part=0, end=0):
     if query("SELECT EXISTS (SELECT FROM gallery) AND EXISTS (SELECT FROM torrent)") != "t":
         raise SystemExit("Seed the Neon database before running the crawler")
@@ -47,13 +63,13 @@ def crawl(db, task, part=0, end=0):
     elif task == "backfill":
         run("backfill", "-offset", "336")
     elif task == "resync":
-        # Six disjoint 15-day intervals use the same timestamp across all runners.
-        stop = end - part * 15 * 86400
+        # Eighteen disjoint 5-day intervals use the same timestamp across all runners.
+        stop = end - part * 5 * 86400
         pairs = query("""
             SELECT gid || '/' || token FROM gallery
             WHERE posted >= to_timestamp(:'start'::bigint)
               AND posted < to_timestamp(:'stop'::bigint) ORDER BY gid
-        """, start=stop - 15 * 86400, stop=stop)
+        """, start=stop - 5 * 86400, stop=stop)
         if pairs:
             Path("galleries.txt").write_text(pairs)
             run("fetch", "-file", "galleries.txt")
@@ -90,6 +106,64 @@ def sample(stats, reference):
     return dict(row.split("|", 1) for row in rows.splitlines())
 
 
+def historical_keys(missing):
+    """Only downgrade missing keys with evidence that they are obsolete."""
+    if not missing:
+        return set()
+    rows = query("""
+        WITH missing AS (
+            SELECT split_part(key, '/', 1) AS kind, split_part(key, '/', 2)::int AS id,
+                   NULLIF(split_part(key, '/', 3), '')::int AS gid, key
+            FROM json_array_elements_text(:'keys'::json) AS keys(key)
+        )
+        SELECT m.key FROM missing m JOIN gallery g ON g.gid = m.id
+        WHERE m.kind = 'gallery' AND g.replaced
+        UNION ALL
+        SELECT m.key || '|' || g.token || '|' || t.hash
+        FROM missing m JOIN torrent t ON t.id = m.id AND t.gid = m.gid
+        JOIN gallery g ON g.gid = t.gid
+        WHERE m.kind = 'torrent' AND t.hash IS NOT NULL;
+    """, reference=True, keys=json.dumps(missing))
+    history = set()
+    tokens = {}
+    torrents = {}
+    for row in rows.splitlines():
+        if row.startswith("gallery/"):
+            history.add(row)
+        else:
+            key, token, digest = row.split("|")
+            gid = int(key.split("/")[2])
+            tokens[gid] = token
+            torrents[key] = (gid, digest)
+
+    # One bounded request per comparison. Large gaps need investigation.
+    if not tokens:
+        return history
+    if len(tokens) > 25:
+        print("::warning::More than 25 galleries have missing torrents. Skipping upstream verification.")
+        return history
+    payload = dict(method="gdata", gidlist=list(tokens.items()), namespace=1)
+    request = Request("https://api.e-hentai.org/api.php", data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            metadata = json.load(response)["gmetadata"]
+        current = {}
+        for item in metadata:
+            if item.get("error"):
+                continue
+            hashes = {t["hash"].lower() for t in item["torrents"]}
+            if len(hashes) == int(item["torrentcount"]) and all(hashes):
+                current[int(item["gid"])] = hashes
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        print("::warning::Could not verify current torrents. Missing keys remain failures.")
+        return history
+    for key, (gid, digest) in torrents.items():
+        if gid in current and digest.lower() not in current[gid]:
+            history.add(key)
+    return history
+
+
 def compare():
     live = json.loads(query(STATS, reference=True))
     neon = json.loads(query(STATS))
@@ -97,7 +171,9 @@ def compare():
         raise SystemExit("Empty live reference")
     expected = sample(live, True)
     actual = sample(live, False)
-    missing = sorted(expected.keys() - actual.keys())
+    missing = expected.keys() - actual.keys()
+    history = historical_keys(sorted(missing))
+    missing = sorted(missing - history)
     extra = sorted(actual.keys() - expected.keys())
     changed = sorted(k for k in expected.keys() & actual.keys() if expected[k] != actual[k])
     issues = []
@@ -108,6 +184,8 @@ def compare():
         latest = datetime.fromtimestamp(stats["posted"], timezone.utc) if stats["posted"] else "empty"
         report.append(f"\n{label} latest gallery {latest}, max torrent ID {stats['torrent_id']}")
     report.append("\nGallery 24h ending 1h before live latest, last 2000 live torrent ID values.")
+    if history:
+        report.append(f"\nHistorical keys absent from Neon ({len(history)}) " + ", ".join(sorted(history)[:10]))
     for name, keys in (("Missing", missing), ("Extra", extra), ("Changed", changed)):
         report.append(f"\n{name} on Neon ({len(keys)}) " + ", ".join(keys[:10]))
     for table in ("gallery", "torrent"):
@@ -117,6 +195,8 @@ def compare():
             issues.append(f"empty {table} reference sample")
     if any(neon[key] < live[key] for key in ("gallery", "tag", "torrent")):
         print("::warning::Some Neon table counts are lower than live.")
+    if history:
+        print("::warning::Neon lacks replaced galleries or retired torrents. See the summary for IDs.")
     if missing:
         issues.append("missing reference keys")
     for key in ("posted", "torrent_id"):
@@ -146,4 +226,7 @@ if __name__ == "__main__":
     else:
         if os.environ.get("GITHUB_ACTIONS") != "true":
             raise SystemExit("Neon writes are restricted to GitHub Actions")
-        crawl(db, sys.argv[1], *map(int, sys.argv[2:]))
+        if sys.argv[1] == "finish-interrupted":
+            finish_interrupted()
+        else:
+            crawl(db, sys.argv[1], *map(int, sys.argv[2:]))

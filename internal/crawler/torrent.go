@@ -180,7 +180,7 @@ func (c *TorrentCrawler) processTorrentItems(ctx context.Context, items []Torren
 	}
 
 	c.logger.Debug("checking existing galleries", zap.Int("count", len(gids)))
-	existingGids, err := c.getExistingGalleryIDs(ctx, gids)
+	existingGids, err := getExistingGalleryIDs(ctx, gids)
 	if err != nil {
 		return fmt.Errorf("get existing galleries: %w", err)
 	}
@@ -550,18 +550,13 @@ func (c *TorrentCrawler) getExistingTorrentIDs(ctx context.Context, after int) (
 	return ids, rows.Err()
 }
 
-func (c *TorrentCrawler) getExistingGalleryIDs(ctx context.Context, gids []int) ([]int, error) {
+func getExistingGalleryIDs(ctx context.Context, gids []int) ([]int, error) {
 	if len(gids) == 0 {
 		return []int{}, nil
 	}
 
 	pool := database.GetPool()
 	query := `SELECT gid FROM gallery WHERE gid = ANY($1)`
-
-	c.logger.Debug("executing query",
-		zap.String("sql", utils.FormatSQL(query)),
-		zap.Int("count", len(gids)),
-	)
 
 	rows, err := pool.Query(ctx, query, gids)
 	if err != nil {

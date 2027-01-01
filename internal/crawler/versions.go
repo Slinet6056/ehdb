@@ -24,54 +24,59 @@ type importCounts struct {
 }
 
 func (c *GalleryCrawler) importGalleries(ctx context.Context, items []GalleryListItem, opts importOptions) (importCounts, error) {
-	metadata, seeds, err := c.fetchMetadataForItems(ctx, items)
+	metadata, err := c.fetchMetadataForItems(ctx, items, opts.missingOnly)
 	if err != nil {
 		return importCounts{}, err
 	}
+	if len(metadata) == 0 {
+		return importCounts{}, nil
+	}
 	if opts.incremental {
-		if err := checkIncrementalMetadata(metadata, seeds); err != nil {
+		if err := checkIncrementalMetadata(metadata); err != nil {
 			return importCounts{}, err
 		}
 	}
 	return NewImporter(c.logger).Import(ctx, metadata, opts)
 }
 
-// Walk both directions. current_gid can be the immediate successor, not the
-// latest version. Even a locally known gallery can lead to a missing neighbor.
-func (c *GalleryCrawler) fetchMetadataForItems(ctx context.Context, items []GalleryListItem) ([]database.GalleryMetadata, map[int]bool, error) {
-	seen := make(map[int]bool, len(items))
-	seeds := make(map[int]bool, len(items))
-	queue := make([][2]any, 0, len(items))
-
-	enqueueSeed := func(id, key string) error {
-		gid, err := strconv.Atoi(id)
-		if err != nil || gid <= 0 {
-			return fmt.Errorf("invalid gallery ID %q", id)
-		}
-		if seen[gid] {
-			seeds[gid] = true
-			return nil
-		}
-		if key == "" {
-			return fmt.Errorf("missing token for gallery %d", gid)
-		}
-		seen[gid] = true
-		seeds[gid] = true
-		queue = append(queue, [2]any{gid, key})
-		return nil
-	}
-
+// Only request explicit inputs. Version links describe relationships, not work to enqueue.
+func (c *GalleryCrawler) fetchMetadataForItems(ctx context.Context, items []GalleryListItem, missingOnly bool) ([]database.GalleryMetadata, error) {
+	tokens := make(map[int]string, len(items))
+	gids := make([]int, 0, len(items))
 	for _, item := range items {
-		if err := enqueueSeed(item.Gid, item.Token); err != nil {
-			return nil, nil, err
+		gid, err := strconv.Atoi(item.Gid)
+		if err != nil || gid <= 0 {
+			return nil, fmt.Errorf("invalid gallery ID %q", item.Gid)
+		}
+		if tokens[gid] != "" {
+			continue
+		}
+		if item.Token == "" {
+			return nil, fmt.Errorf("missing token for gallery %d", gid)
+		}
+		tokens[gid] = item.Token
+		gids = append(gids, gid)
+	}
+	if missingOnly {
+		existing, err := getExistingGalleryIDs(ctx, gids)
+		if err != nil {
+			return nil, fmt.Errorf("filter existing galleries: %w", err)
+		}
+		for _, gid := range existing {
+			delete(tokens, gid)
+		}
+		c.logger.Info("filtered backfill galleries", zap.Int("existing", len(existing)), zap.Int("missing", len(tokens)))
+	}
+	queue := make([][2]any, 0, len(tokens))
+	for _, gid := range gids {
+		if token, ok := tokens[gid]; ok {
+			queue = append(queue, [2]any{gid, token})
 		}
 	}
-
-	seedCount := len(queue)
-	all := make([]database.GalleryMetadata, 0, seedCount)
+	all := make([]database.GalleryMetadata, 0, len(queue))
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		n := min(25, len(queue))
 		batch := queue[:n]
@@ -86,43 +91,14 @@ func (c *GalleryCrawler) fetchMetadataForItems(ctx context.Context, items []Gall
 			return c.GetMetadatas(batch)
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("fetch metadata batch %d-%d: %w", len(all), len(all)+n, err)
-		}
-
-		for _, m := range metadata {
-			if m.Error != "" {
-				continue
-			}
-			for _, link := range []struct {
-				gid int
-				key string
-			}{
-				{int(m.ParentGid), m.ParentKey},
-				{int(m.CurrentGid), m.CurrentKey},
-				{int(m.FirstGid), m.FirstKey},
-			} {
-				if link.gid <= 0 || seen[link.gid] {
-					continue
-				}
-				if link.key == "" {
-					if c.logger != nil {
-						c.logger.Warn("skipping version link without token",
-							zap.Int("gid", m.Gid),
-							zap.Int("linked_gid", link.gid),
-						)
-					}
-					continue
-				}
-				seen[link.gid] = true
-				queue = append(queue, [2]any{link.gid, link.key})
-			}
+			return nil, fmt.Errorf("fetch metadata batch %d-%d: %w", len(all), len(all)+n, err)
 		}
 
 		all = append(all, metadata...)
 		if len(queue) > 0 && c.cfg.APIDelaySeconds > 0 {
 			select {
 			case <-ctx.Done():
-				return nil, nil, ctx.Err()
+				return nil, ctx.Err()
 			case <-time.After(time.Duration(c.cfg.APIDelaySeconds) * time.Second):
 			}
 		}
@@ -130,9 +106,8 @@ func (c *GalleryCrawler) fetchMetadataForItems(ctx context.Context, items []Gall
 
 	if c.logger != nil {
 		c.logger.Info("fetched gallery metadata",
-			zap.Int("requested", seedCount),
-			zap.Int("linked", max(0, len(all)-seedCount)),
+			zap.Int("requested", len(all)),
 		)
 	}
-	return all, seeds, nil
+	return all, nil
 }

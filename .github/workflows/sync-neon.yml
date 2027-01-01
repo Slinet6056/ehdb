@@ -45,11 +45,11 @@ jobs:
     needs: plan
     if: needs.plan.outputs.task != 'compare'
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 350
     strategy:
       max-parallel: 1
       matrix:
-        part: ${{ fromJSON(needs.plan.outputs.task == 'resync' && '[0,1,2,3,4,5]' || '[0]') }}
+        part: ${{ fromJSON(needs.plan.outputs.task == 'resync' && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]' || '[0]') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -71,12 +71,22 @@ jobs:
           export EHENTAI_COOKIES_JSON
           python3 .github/scripts/write_cookies_json.py
       - name: Sync only to Neon
+        id: sync
+        timeout-minutes: 340
         env:
+          EHDB_SYNC_ATTEMPT_FILE: ${{ runner.temp }}/ehdb-attempt.json
           TASK: ${{ needs.plan.outputs.task }}
           END_TIME: ${{ needs.plan.outputs.end }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           EHENTAI_COOKIES: ${{ secrets.EHENTAI_COOKIES }}
         run: python3 .github/scripts/neon_sync.py "$TASK" ${{ matrix.part }} "$END_TIME"
+      - name: Record interrupted sync
+        if: ${{ always() && (steps.sync.outcome == 'failure' || steps.sync.outcome == 'cancelled') }}
+        timeout-minutes: 1
+        env:
+          EHDB_SYNC_ATTEMPT_FILE: ${{ runner.temp }}/ehdb-attempt.json
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: python3 .github/scripts/neon_sync.py finish-interrupted
       - if: always()
         run: rm -f config.yaml cookies.json galleries.txt
 
@@ -92,9 +102,20 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go build -o bin/ehdb-sync ./cmd/sync
-      - env:
+      - name: Mark replaced galleries
+        id: sync
+        timeout-minutes: 340
+        env:
+          EHDB_SYNC_ATTEMPT_FILE: ${{ runner.temp }}/ehdb-attempt.json
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
         run: python3 .github/scripts/neon_sync.py mark
+      - name: Record interrupted sync
+        if: ${{ always() && (steps.sync.outcome == 'failure' || steps.sync.outcome == 'cancelled') }}
+        timeout-minutes: 1
+        env:
+          EHDB_SYNC_ATTEMPT_FILE: ${{ runner.temp }}/ehdb-attempt.json
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: python3 .github/scripts/neon_sync.py finish-interrupted
       - if: always()
         run: rm -f config.yaml
 
