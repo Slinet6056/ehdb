@@ -116,8 +116,10 @@ def historical_keys(missing):
                    NULLIF(split_part(key, '/', 3), '')::int AS gid, key
             FROM json_array_elements_text(:'keys'::json) AS keys(key)
         )
-        SELECT m.key FROM missing m JOIN gallery g ON g.gid = m.id
-        WHERE m.kind = 'gallery' AND g.replaced
+        SELECT CASE WHEN g.replaced THEN m.key
+                    ELSE m.key || '|' || COALESCE(g.root_gid, g.gid) END
+        FROM missing m JOIN gallery g ON g.gid = m.id
+        WHERE m.kind = 'gallery'
         UNION ALL
         SELECT m.key || '|' || g.token || '|' || t.hash
         FROM missing m JOIN torrent t ON t.id = m.id AND t.gid = m.gid
@@ -125,22 +127,43 @@ def historical_keys(missing):
         WHERE m.kind = 'torrent' AND t.hash IS NOT NULL;
     """, reference=True, keys=json.dumps(missing))
     history = set()
+    galleries = {}
     tokens = {}
     torrents = {}
     for row in rows.splitlines():
         if row.startswith("gallery/"):
-            history.add(row)
+            key, _, root = row.partition("|")
+            if root:
+                galleries[int(key.split("/")[1])] = int(root)
+            else:
+                history.add(key)
         else:
             key, token, digest = row.split("|")
             gid = int(key.split("/")[2])
             tokens[gid] = token
             torrents[key] = (gid, digest)
 
+    # A newer version may have appeared after the live snapshot. Look outside
+    # the sample window, but only verify successors already present on Neon.
+    successors = {}
+    if galleries and len(galleries) <= 25:
+        rows = query("""
+            SELECT DISTINCT ON (m.key) m.key, g.gid, g.token
+            FROM json_each_text(:'roots'::json) AS m
+            JOIN gallery g ON g.root_gid = m.value::int AND g.gid > m.key::int
+            WHERE NOT g.replaced
+            ORDER BY m.key, g.gid DESC;
+        """, roots=json.dumps(galleries))
+        for row in rows.splitlines():
+            old, gid, token = row.split("|")
+            successors.setdefault(int(gid), set()).add(int(old))
+            tokens[int(gid)] = token
+
     # One bounded request per comparison. Large gaps need investigation.
     if not tokens:
         return history
     if len(tokens) > 25:
-        print("::warning::More than 25 galleries have missing torrents. Skipping upstream verification.")
+        print("::warning::More than 25 galleries to verify. Skipping upstream verification.")
         return history
     payload = dict(method="gdata", gidlist=list(tokens.items()), namespace=1)
     request = Request("https://api.e-hentai.org/api.php", data=json.dumps(payload).encode(),
@@ -149,15 +172,26 @@ def historical_keys(missing):
         with urlopen(request, timeout=20) as response:
             metadata = json.load(response)["gmetadata"]
         current = {}
+        replaced = set()
+        torrent_gids = {gid for gid, _ in torrents.values()}
         for item in metadata:
             if item.get("error"):
                 continue
+            gid = int(item["gid"])
+            # Apply the same predecessor rule as the gallery importer.
+            for old in successors.get(gid, ()):
+                if (int(item.get("parent_gid") or 0) == old
+                        or int(item.get("first_gid") or 0) == galleries[old]):
+                    replaced.add(f"gallery/{old}")
+            if gid not in torrent_gids:
+                continue
             hashes = {t["hash"].lower() for t in item["torrents"]}
             if len(hashes) == int(item["torrentcount"]) and all(hashes):
-                current[int(item["gid"])] = hashes
+                current[gid] = hashes
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        print("::warning::Could not verify current torrents. Missing keys remain failures.")
+        print("::warning::Could not verify upstream metadata. Missing keys remain failures.")
         return history
+    history.update(replaced)
     for key, (gid, digest) in torrents.items():
         if gid in current and digest.lower() not in current[gid]:
             history.add(key)

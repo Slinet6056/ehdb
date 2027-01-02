@@ -79,6 +79,41 @@ class NeonSyncTest(unittest.TestCase):
 
     @patch("neon_sync.urlopen")
     @patch("neon_sync.query")
+    def test_gallery_replaced_after_snapshot(self, query, urlopen):
+        key = "gallery/4450270"
+        live = key + "|4412898"
+        neon = "4450270|4450652|token"
+        for item, confirmed in [
+            (dict(gid=4450652, parent_gid="4450270"), True),
+            (dict(gid=4450652, first_gid="4412898"), True),
+            (dict(gid=4450652, first_gid="123"), False),
+            (dict(gid=4450653, parent_gid="4450270"), False),
+            (dict(gid=4450652, error="unavailable"), False),
+        ]:
+            with self.subTest(item=item):
+                query.side_effect = [live, neon]
+                urlopen.return_value.__enter__.return_value.read.return_value = json.dumps(dict(gmetadata=[item]))
+                self.assertEqual(neon_sync.historical_keys([key]), {key} if confirmed else set())
+                self.assertEqual(json.loads(urlopen.call_args.args[0].data)["gidlist"], [[4450652, "token"]])
+        query.side_effect = [live, neon]
+        urlopen.side_effect = TimeoutError()
+        self.assertFalse(neon_sync.historical_keys([key]))
+        urlopen.reset_mock()
+        query.side_effect = [live, ""]
+        self.assertFalse(neon_sync.historical_keys([key]))
+        urlopen.assert_not_called()
+
+    @patch("neon_sync.urlopen")
+    @patch("neon_sync.query", side_effect=["gallery/1|1\ntorrent/10/2|token|active", "1|2|token"])
+    def test_successor_and_torrent_share_request(self, query, urlopen):
+        item = dict(gid=2, parent_gid="1", torrentcount="1", torrents=[dict(hash="active")])
+        urlopen.return_value.__enter__.return_value.read.return_value = json.dumps(dict(gmetadata=[item]))
+        self.assertEqual(neon_sync.historical_keys(["gallery/1", "torrent/10/2"]), {"gallery/1"})
+        urlopen.assert_called_once()
+        self.assertEqual(json.loads(urlopen.call_args.args[0].data)["gidlist"], [[2, "token"]])
+
+    @patch("neon_sync.urlopen")
+    @patch("neon_sync.query")
     def test_large_gaps_do_not_trigger_bulk_requests(self, query, urlopen):
         query.return_value = "\n".join(f"torrent/{i}/{i}|token|hash" for i in range(1, 27))
         self.assertFalse(neon_sync.historical_keys([f"torrent/{i}/{i}" for i in range(1, 27)]))
